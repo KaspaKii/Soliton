@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>kaspa-epmt-verify WASM Self-Test & Sidecar Proof Check (Spec v2.4, v0.9.9)</title>
+  <style>
+    body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2rem; max-width: 920px; background: #fff; color: #111; }
+    pre { background: #f6f8fa; padding: 1rem; border: 1px solid #d0d7de; overflow-x: auto; white-space: pre-wrap; }
+    section { margin-top: 2rem; padding-top: 1.5rem; border-top: 1px solid #d0d7de; }
+    label { display: block; margin-top: 0.75rem; font-weight: 600; }
+    input { width: 100%; box-sizing: border-box; padding: 0.5rem; margin-top: 0.25rem; font-family: inherit; border: 1px solid #d0d7de; }
+    button { margin-top: 1rem; padding: 0.55rem 1.1rem; font-family: inherit; font-weight: 600; cursor: pointer; background: #111; color: #fff; border: none; }
+  </style>
+</head>
+<body>
+  <h1>kaspa-epmt-verify WASM Self-Test (Spec v2.4, v0.9.9)</h1>
+  <p>Build with <code>wasm-pack build crates/kaspa-epmt-wasm --target web --out-dir ../../wasm-test/pkg-web</code> and serve repo root over HTTP.</p>
+  <pre id="out">Running...</pre>
+
+  <section>
+    <h2>Check a Proof from the Sidecar</h2>
+    <p>Fetches a base proof from a running <code>kaspa-epmt-sidecar</code> and verifies it locally inside browser WASM.</p>
+    <label>Sidecar URL <input id="sidecarUrl" value="http://127.0.0.1:18310"></label>
+    <label>Transaction ID (64 hex chars) <input id="txid" placeholder="64-character hex txid"></label>
+    <label>Output Index <input id="vout" type="number" value="0" min="0"></label>
+    <button id="verifyBtn" type="button">Fetch &amp; Verify in WASM</button>
+    <pre id="playOut">Enter an outpoint and click "Fetch &amp; Verify in WASM".</pre>
+  </section>
+
+  <script type="module">
+    import init, * as wasm from "./pkg-web/kaspa_epmt_wasm.js";
+    import { makeOutpointKey, hexToBytes } from "../sdk/ts/index.mjs";
+
+    const out = document.getElementById("out");
+    const playOut = document.getElementById("playOut");
+    const concat = (arrs) => {
+      const res = new Uint8Array(arrs.reduce((s, a) => s + a.length, 0));
+      let off = 0;
+      for (const a of arrs) { res.set(a, off); off += a.length; }
+      return res;
+    };
+
+    try {
+      await init();
+      const [v, sv, lv] = await Promise.all([
+        fetch("../vectors/epmt_vectors.json").then((r) => r.json()),
+        fetch("../vectors/epmt_schedule_vectors.json").then((r) => r.json()),
+        fetch("../vectors/epmt_lag_vectors.json").then((r) => r.json()),
+      ]);
+      const ew = BigInt(v.epoch_width);
+      const hdr = hexToBytes(v.proof_header_commitment);
+      const bs = BigInt(v.proof_header_blue_score);
+
+      const t0 = performance.now();
+      for (const blk of v.blocks) {
+        JSON.parse(wasm.verify_opening_wasm(
+          hexToBytes(blk.expected_epoch_opening),
+          hexToBytes(blk.expected_utxo_commitment),
+          BigInt(blk.blue_score),
+          ew
+        ));
+      }
+      JSON.parse(wasm.verify_proof_wasm(hdr, bs, ew, hexToBytes(v.member_inline_key), hexToBytes(v.member_inline_proof)));
+      JSON.parse(wasm.verify_proof_wasm(hdr, bs, ew, hexToBytes(v.member_hashed_key), hexToBytes(v.member_hashed_proof)));
+      JSON.parse(wasm.verify_proof_wasm(hdr, bs, ew, hexToBytes(v.absent_inline_key), hexToBytes(v.absent_inline_proof)));
+      JSON.parse(wasm.verify_proof_wasm(hdr, bs, ew, hexToBytes(v.absent_hashed_key), hexToBytes(v.absent_hashed_proof)));
+      JSON.parse(wasm.verify_batch_proof_wasm(hdr, bs, ew, concat(v.batch_keys.map(hexToBytes)), hexToBytes(v.batch_proof)));
+      JSON.parse(wasm.verify_delta_event_proof_wasm(hdr, bs, ew, hexToBytes(v.delta_curr_rem_key), hexToBytes(v.delta_curr_rem_proof)));
+      JSON.parse(wasm.verify_delta_event_proof_wasm(hdr, bs, ew, hexToBytes(v.delta_curr_add_key), hexToBytes(v.delta_curr_add_proof)));
+      JSON.parse(wasm.verify_delta_event_proof_wasm(hdr, bs, ew, hexToBytes(v.delta_prev_rem_key), hexToBytes(v.delta_prev_rem_proof)));
+      JSON.parse(wasm.verify_delta_event_proof_wasm(hdr, bs, ew, hexToBytes(v.delta_prev_add_key), hexToBytes(v.delta_prev_add_proof)));
+
+      const sched = BigUint64Array.from(sv.segments.flatMap((s) => [BigInt(s.start_blue_score), BigInt(s.start_epoch_id), BigInt(s.epoch_width)]));
+      for (const blk of sv.blocks) {
+        JSON.parse(wasm.verify_opening_sched_wasm(
+          hexToBytes(blk.expected_epoch_opening),
+          hexToBytes(blk.expected_utxo_commitment),
+          BigInt(blk.blue_score),
+          sched
+        ));
+      }
+      for (const h of sv.proof_headers) {
+        const shdr = hexToBytes(h.header_commitment);
+        const sbs = BigInt(h.header_blue_score);
+        for (const p of h.base_proofs) {
+          JSON.parse(wasm.verify_proof_sched_wasm(shdr, sbs, sched, hexToBytes(p.key), hexToBytes(p.proof)));
+        }
+        JSON.parse(wasm.verify_batch_proof_sched_wasm(shdr, sbs, sched, concat(h.batch_keys.map(hexToBytes)), hexToBytes(h.batch_proof)));
+        for (const dp of h.delta_proofs) {
+          JSON.parse(wasm.verify_delta_event_proof_sched_wasm(shdr, sbs, sched, hexToBytes(dp.key), hexToBytes(dp.proof)));
+        }
+      }
+
+      const lk = BigInt(lv.ghostdag_k);
+      const lew = BigInt(lv.epoch_width);
+      for (const c of lv.carriers) {
+        const cands = Array.from(wasm.carried_parent_blue_scores_wasm(BigInt(c.carrier_blue_score), lk, lew));
+        let okCount = 0;
+        for (const pbs of cands) {
+          try {
+            wasm.verify_opening_wasm(hexToBytes(c.carried_epoch_opening), hexToBytes(c.carried_utxo_commitment), pbs, lew);
+            okCount += 1;
+          } catch {}
+        }
+        if (okCount !== 1) throw new Error(`carrier ${c.carrier_blue_score}: expected 1 accepting candidate, got ${okCount}`);
+      }
+      const bigCands = Array.from(wasm.carried_parent_blue_scores_wasm(2000000001n, 500000000n, 1000000000n));
+      if (bigCands.length !== 2 || bigCands[0] !== 2000000000n || bigCands[1] !== 1999999999n) {
+        throw new Error("large-K O(1) light-client check failed");
+      }
+
+      const dt = (performance.now() - t0).toFixed(2);
+      out.textContent = `PASSED all Spec v2.4 browser WASM checks (${v.blocks.length} base + ${sv.blocks.length} schedule + ${lv.carriers.length} lag carriers) in ${dt} ms.`;
+    } catch (err) {
+      out.textContent = `FAILED: ${err}`;
+    }
+
+    document.getElementById("verifyBtn").addEventListener("click", async () => {
+      try {
+        const base = document.getElementById("sidecarUrl").value.replace(/\/$/, "");
+        const txid = document.getElementById("txid").value.trim();
+        const vout = Number(document.getElementById("vout").value);
+        playOut.textContent = "Fetching proof...";
+        const resp = await fetch(`${base}/v1/proof/${txid}/${vout}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+        const dto = await resp.json();
+        const t0 = performance.now();
+        const verified = JSON.parse(
+          wasm.verify_proof_wasm(
+            hexToBytes(dto.header_commitment),
+            BigInt(dto.header_blue_score),
+            BigInt(dto.epoch_width),
+            makeOutpointKey(txid, vout),
+            hexToBytes(dto.proof_hex),
+          ),
+        );
+        const dt = (performance.now() - t0).toFixed(2);
+        playOut.textContent = JSON.stringify({ verified_in_ms: Number(dt), proof_bytes: dto.proof_bytes, ...verified }, null, 2);
+      } catch (err) {
+        playOut.textContent = `ERROR: ${err}`;
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+[package]
+name = "kaspa-epmt-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Benchmark of the E-PMT engines (Spec v2.4): in-RAM, RocksDB-backed hybrid, and a per-block trie for comparison"
+
+[features]
+default = []
+rocksdb = ["dep:rocksdb", "kaspa-epmt/rocksdb"]
+
+[dependencies]
+kaspa-epmt = { path = "../kaspa-epmt" }
+blake2b_simd = "1.0.5"
+clap = { version = "4.5", features = ["derive"] }
+rand = "0.8"
+rayon = "1.10"
+rocksdb = { version = "0.25", optional = true }

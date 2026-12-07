@@ -1,0 +1,12 @@
+GATE_OUTPUT_*.md
+FUZZ_LONG_*.md
+target/
+**/target/
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/coverage/
+wasm-test/pkg-node/
+wasm-test/pkg-web/
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,553 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5ea1965..17159ad 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -839,13 +839,12 @@ dependencies = [
+ 
+ [[package]]
+ name = "blake2b_simd"
+-version = "1.0.2"
++version = "1.0.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "23285ad32269793932e830392f2fe2f83e26488fd3ec778883a93c8323735780"
++checksum = "3560a7b1951efe814fcd721938313adc56753ca39f4b23847d7e9a2402f5dbff"
+ dependencies = [
+- "arrayref",
+  "arrayvec",
+- "constant_time_eq 0.3.1",
++ "constant_time_eq",
+ ]
+ 
+ [[package]]
+@@ -858,7 +857,7 @@ dependencies = [
+  "arrayvec",
+  "cc",
+  "cfg-if",
+- "constant_time_eq 0.4.2",
++ "constant_time_eq",
+  "cpufeatures 0.2.17",
+ ]
+ 
+@@ -1250,12 +1249,6 @@ version = "0.9.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+ 
+-[[package]]
+-name = "constant_time_eq"
+-version = "0.3.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7c74b8349d32d297c9134b8c88677813a227df8f779daa29bfc29c183fe3dca6"
+-
+ [[package]]
+ name = "constant_time_eq"
+ version = "0.4.2"
+@@ -3243,6 +3236,8 @@ dependencies = [
+  "kaspa-consensusmanager",
+  "kaspa-core",
+  "kaspa-database",
++ "kaspa-epmt",
++ "kaspa-epmt-virtual-hook",
+  "kaspa-hashes",
+  "kaspa-math",
+  "kaspa-merkle",
+@@ -3470,6 +3465,34 @@ dependencies = [
+  "thiserror 2.0.18",
+ ]
+ 
++[[package]]
++name = "kaspa-epmt"
++version = "0.9.9"
++dependencies = [
++ "blake2b_simd",
++ "kaspa-epmt-verify",
++ "rayon",
++ "rocksdb",
++ "serde",
++ "thiserror 1.0.64",
++]
++
++[[package]]
++name = "kaspa-epmt-verify"
++version = "0.9.9"
++dependencies = [
++ "blake2b_simd",
++]
++
++[[package]]
++name = "kaspa-epmt-virtual-hook"
++version = "0.9.9"
++dependencies = [
++ "kaspa-consensus-core",
++ "kaspa-epmt",
++ "kaspa-hashes",
++]
++
+ [[package]]
+ name = "kaspa-grpc-client"
+ version = "2.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 5f08981..d7086c5 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -155,6 +155,9 @@ kaspa-wrpc-wasm = { version = "2.1.0", path = "rpc/wrpc/wasm" }
+ kaspa-wrpc-example-subscriber = { version = "2.1.0", path = "rpc/wrpc/examples/subscriber" }
+ kaspad = { version = "2.1.0", path = "kaspad" }
+ kaspa-alloc = { version = "2.1.0", path = "utils/alloc" }
++# E-PMT shadow mode (`kaspad --epmt-shadow`), path to a local kaspa-epmt checkout
++kaspa-epmt = { path = "../kaspa-epmt/crates/kaspa-epmt", features = ["rocksdb"] }
++kaspa-epmt-virtual-hook = { path = "../kaspa-epmt/integrations/rusty-kaspa-shadow/kaspa-epmt-virtual-hook" }
+ 
+ # external
+ aes = "0.8.3"
+@@ -382,6 +385,12 @@ workflow-http = { version = "0.19.0", default-features = false, features = ["rus
+ # https://github.com/aspectron/nw-sys
+ # nw-sys = { path = "../nw-sys" }
+ 
++# The E-PMT hook pins these two crates by git rev 68cf8a5; resolve them to this checkout so the
++# hook and consensus share one `TransactionOutpoint` / `UtxoEntry` / `Hash` type.
++[patch."https://github.com/kaspanet/rusty-kaspa"]
++kaspa-consensus-core = { path = "consensus/core" }
++kaspa-hashes = { path = "crypto/hashes" }
++
+ [profile.release]
+ lto = "thin"
+ strip = true
+diff --git a/consensus/Cargo.toml b/consensus/Cargo.toml
+index c87a836..4b2c98e 100644
+--- a/consensus/Cargo.toml
++++ b/consensus/Cargo.toml
+@@ -25,6 +25,8 @@ kaspa-consensus-notify.workspace = true
+ kaspa-consensusmanager.workspace = true
+ kaspa-core.workspace = true
+ kaspa-database.workspace = true
++kaspa-epmt.workspace = true
++kaspa-epmt-virtual-hook.workspace = true
+ kaspa-hashes.workspace = true
+ kaspa-math = { workspace = true, features = ["std"] }
+ kaspa-merkle.workspace = true
+diff --git a/consensus/core/src/config/mod.rs b/consensus/core/src/config/mod.rs
+index 7cd502b..0b92e3a 100644
+--- a/consensus/core/src/config/mod.rs
++++ b/consensus/core/src/config/mod.rs
+@@ -79,6 +79,13 @@ pub struct Config {
+ 
+     /// The number of days to keep data for
+     pub retention_period_days: Option<f64>,
++
++    /// Compute a shadow E-PMT UTXO commitment in the virtual processor (`--epmt-shadow`).
++    /// Observational only: never written to headers and never consulted by consensus.
++    pub epmt_shadow: bool,
++
++    /// E-PMT pinned-subtree depth used when `epmt_shadow` is set
++    pub epmt_shadow_pin_depth: u16,
+ }
+ 
+ impl Config {
+@@ -109,6 +116,8 @@ impl Config {
+             disable_upnp: false,
+             ram_scale: 1.0,
+             retention_period_days: None,
++            epmt_shadow: false,
++            epmt_shadow_pin_depth: 0,
+         }
+     }
+ 
+diff --git a/consensus/src/consensus/mod.rs b/consensus/src/consensus/mod.rs
+index 9a55821..fd5bd85 100644
+--- a/consensus/src/consensus/mod.rs
++++ b/consensus/src/consensus/mod.rs
+@@ -278,6 +278,7 @@ impl Consensus {
+             notification_root.clone(),
+             counters.clone(),
+             mining_rules,
++            config.epmt_shadow.then_some(config.epmt_shadow_pin_depth),
+         ));
+ 
+         let pruning_processor = Arc::new(PruningProcessor::new(
+diff --git a/consensus/src/pipeline/virtual_processor/epmt_shadow.rs b/consensus/src/pipeline/virtual_processor/epmt_shadow.rs
+new file mode 100644
+index 0000000..3edaf24
+--- /dev/null
++++ b/consensus/src/pipeline/virtual_processor/epmt_shadow.rs
+@@ -0,0 +1,262 @@
++//! Opt-in E-PMT shadow commitment for the virtual processor (`kaspad --epmt-shadow`).
++//!
++//! After `resolve_virtual` has committed a new virtual state, the UTXO diff of every block newly added to the
++//! selected chain is fed, oldest first, to an E-PMT tracker kept in its own RocksDB store. Nothing here writes to a
++//! consensus store or touches `header.utxo_commitment` (MuHash3072 stays authoritative). Any error is logged and turns
++//! the shadow off for the rest of the run; block processing carries on.
++//!
++//! Startup tries a fast verified cold-reopen from the persisted `shadow_anchor` first (replaying only the blocks
++//! between the saved anchor and the current sink), falling back to a streaming zero-BTreeMap rebuild only if the
++//! store is absent, torn (`IncompleteEpochCommit`), or unreachable from the sink.
++
++use super::VirtualStateProcessor;
++use crate::{
++    model::stores::{ghostdag::GhostdagStoreReader, utxo_diffs::UtxoDiffsStoreReader, virtual_state::VirtualStateStoreReader},
++    params::Params,
++};
++use kaspa_consensus_core::{tx::UtxoEntry, ChainPath};
++use kaspa_core::{info, warn};
++use kaspa_epmt::RocksSubtreeStore;
++use kaspa_epmt_virtual_hook::{ShadowConfig, VirtualShadowCommitment};
++use kaspa_hashes::Hash;
++use parking_lot::Mutex;
++use std::path::PathBuf;
++
++/// Applied chain blocks between two metrics log lines
++const LOG_INTERVAL_BLOCKS: u64 = 100;
++
++pub struct EpmtShadow {
++    cfg: ShadowConfig,
++    state: Mutex<ShadowState>,
++}
++
++enum ShadowState {
++    /// Configured, waiting for the first resolved virtual to anchor on
++    Pending,
++    Active(Box<ActiveShadow>),
++    /// Turned off by an invalid configuration or an E-PMT error
++    Disabled,
++}
++
++struct ActiveShadow {
++    tracker: VirtualShadowCommitment<RocksSubtreeStore>,
++    /// Blue score of the last chain block applied to `tracker`
++    last_blue_score: u64,
++    blocks_applied: u64,
++}
++
++impl EpmtShadow {
++    pub fn new(pin_depth: u16, db_path: PathBuf, params: &Params) -> Self {
++        let spill_dir = db_path.join("delta-spill");
++        let mut cfg = ShadowConfig {
++            enabled: true,
++            db_path,
++            pin_depth,
++            ghostdag_k: params.ghostdag_k() as u64,
++            finality_depth: params.finality_depth(),
++            delta_spill_dir: Some(spill_dir),
++            ..ShadowConfig::default()
++        };
++        let checked = kaspa_epmt::epoch_width_for_bps(params.bps()).and_then(|epoch_width| {
++            cfg.epoch_width = epoch_width;
++            VirtualShadowCommitment::<RocksSubtreeStore>::verify_epoch_width_invariants(&cfg)
++        });
++        let state = match checked {
++            Ok(()) => {
++                info!(
++                    "epmt-shadow enabled: epoch width {}, pin depth {} (0=auto), store {}",
++                    cfg.epoch_width,
++                    cfg.pin_depth,
++                    cfg.db_path.display()
++                );
++                ShadowState::Pending
++            }
++            Err(err) => {
++                warn!("epmt-shadow disabled, invalid configuration (consensus unaffected): {err}");
++                ShadowState::Disabled
++            }
++        };
++        Self { cfg, state: Mutex::new(state) }
++    }
++}
++
++impl VirtualStateProcessor {
++    /// Feeds the selected-chain change of one `resolve_virtual` call to the E-PMT shadow, if enabled.
++    /// Called after the new virtual state is committed; it only reads consensus stores.
++    pub(super) fn epmt_shadow_advance(&self, new_sink: Hash, chain_path: &ChainPath) {
++        let Some(shadow) = self.epmt_shadow.as_ref() else { return };
++        let mut state = shadow.state.lock();
++        let result = match std::mem::replace(&mut *state, ShadowState::Disabled) {
++            ShadowState::Disabled => return,
++            ShadowState::Pending => self.epmt_shadow_init(&shadow.cfg, new_sink),
++            ShadowState::Active(mut active) => self.epmt_shadow_apply(&shadow.cfg, &mut active, new_sink, chain_path).map(|()| active),
++        };
++        match result {
++            Ok(active) => *state = ShadowState::Active(active),
++            Err(err) => {
++                warn!("epmt-shadow disabled after error (consensus unaffected): {err}");
++            }
++        }
++    }
++
++    /// Tries fast verified cold-reopen from a persisted `shadow_anchor` first; falls back to a
++    /// streaming zero-BTreeMap rebuild anchored at `sink` if absent, torn, or too far behind.
++    fn epmt_shadow_init(&self, cfg: &ShadowConfig, sink: Hash) -> Result<Box<ActiveShadow>, String> {
++        let sink_blue_score = self.ghostdag_store.get_blue_score(sink).map_err(|e| e.to_string())?;
++
++        // Fast path: cold-reopen an existing store whose verified `shadow_anchor` is an ancestor of `sink`.
++        match VirtualShadowCommitment::try_reopen_rocksdb(cfg, false) {
++            Ok(Some((mut tracker, saved_hash, saved_bs))) if saved_bs <= sink_blue_score => {
++                let mut replay = Vec::new();
++                let mut found = saved_hash == sink;
++                if !found {
++                    for block in self.reachability_service.default_backward_chain_iterator(sink) {
++                        if block == saved_hash {
++                            found = true;
++                            break;
++                        }
++                        let bs = self.ghostdag_store.get_blue_score(block).map_err(|e| e.to_string())?;
++                        if bs <= saved_bs {
++                            break;
++                        }
++                        replay.push((block, bs));
++                        if replay.len() > (cfg.epoch_width as usize).saturating_mul(4) {
++                            break;
++                        }
++                    }
++                }
++                if found {
++                    let mut ok = true;
++                    let mut last_bs = saved_bs;
++                    for (block, bs) in replay.iter().rev() {
++                        match self.utxo_diffs_store.get(*block) {
++                            Ok(diff) => {
++                                if let Err(err) = tracker.apply_virtual_diff(*block, *bs, diff.remove.keys(), diff.add.iter()) {
++                                    warn!("epmt-shadow reopen replay failed at {block}: {err}; rebuilding");
++                                    ok = false;
++                                    break;
++                                }
++                                last_bs = *bs;
++                            }
++                            Err(_) => {
++                                ok = false;
++                                break;
++                            }
++                        }
++                    }
++                    if ok {
++                        info!(
++                            "epmt-shadow cold-reopened from anchor {saved_hash} (bs {saved_bs}), replayed {} blocks to sink {sink} (bs {last_bs})",
++                            replay.len()
++                        );
++                        return Ok(Box::new(ActiveShadow { tracker, last_blue_score: last_bs, blocks_applied: replay.len() as u64 }));
++                    }
++                }
++                // Join any background fold the replay started, so the store is closed before it is cleared below.
++                if let Err(err) = tracker.shutdown() {
++                    warn!("epmt-shadow background fold failed during reopen replay: {err}");
++                }
++            }
++            Ok(Some(_)) | Ok(None) => {}
++            Err(err) => {
++                warn!("epmt-shadow cold-reopen rejected ({err}); rebuilding cleanly");
++            }
++        }
++
++        // Cold rebuild path: stream directly from `virtual_read.utxo_set.iterator()` without building a BTreeMap.
++        if cfg.db_path.exists() {
++            std::fs::remove_dir_all(&cfg.db_path).map_err(|e| format!("cannot clear {}: {e}", cfg.db_path.display()))?;
++        }
++        let virtual_read = self.virtual_stores.read();
++        let virtual_state = virtual_read.state.get().map_err(|e| e.to_string())?;
++        let mut iter_err: Option<String> = None;
++        let live_iter = virtual_read
++            .utxo_set
++            .iterator()
++            .filter_map(|item| match item {
++                Ok((outpoint, entry)) => {
++                    if virtual_state.utxo_diff.add.contains_key(&outpoint) {
++                        None
++                    } else {
++                        Some((outpoint, UtxoEntry::clone(&entry)))
++                    }
++                }
++                Err(e) => {
++                    if iter_err.is_none() {
++                        iter_err = Some(e.to_string());
++                    }
++                    None
++                }
++            })
++            .chain(virtual_state.utxo_diff.remove.iter().map(|(outpoint, entry)| (*outpoint, entry.clone())));
++
++        // `recommended_pin_depth` needs the coin count up front: count the virtual UTXO set in one extra pass
++        // (skipped when the pin depth is configured).
++        let estimated = if cfg.pin_depth == 0 { virtual_read.utxo_set.iterator().count() as u64 } else { 0 };
++        let tracker = VirtualShadowCommitment::init_fresh_rocksdb_owned(cfg, sink, sink_blue_score, estimated, live_iter)
++            .map_err(|e| e.to_string())?;
++        drop(virtual_read);
++        if let Some(err) = iter_err {
++            return Err(err);
++        }
++        let m = tracker.metrics();
++        info!("epmt-shadow initialised at sink {sink} (blue score {sink_blue_score}) from {} UTXOs", m.base_count);
++        Ok(Box::new(ActiveShadow { tracker, last_blue_score: sink_blue_score, blocks_applied: 0 }))
++    }
++
++    /// Rewinds on a selected-chain reorg, then applies every chain block above the last applied one, oldest first.
++    fn epmt_shadow_apply(
++        &self,
++        _cfg: &ShadowConfig,
++        active: &mut ActiveShadow,
++        new_sink: Hash,
++        chain_path: &ChainPath,
++    ) -> Result<(), String> {
++        if let Some(&lowest_removed) = chain_path.removed.last() {
++            let split_point = self.ghostdag_store.get_selected_parent(lowest_removed).map_err(|e| e.to_string())?;
++            let split_blue_score = self.ghostdag_store.get_blue_score(split_point).map_err(|e| e.to_string())?;
++            // Intra-epoch forks roll back in O(1) via `intra_epoch_checkpoints` (zero RocksDB I/O);
++            // cross-epoch forks rewind to the opening checkpoint of `split_blue_score`'s epoch.
++            active.tracker.rewind_for_reorg(split_blue_score).map_err(|e| e.to_string())?;
++            active.last_blue_score = active.tracker.metrics().last_blue_score;
++            if active.last_blue_score > split_blue_score {
++                return Err(format!(
++                    "reorg at blue score {split_blue_score} could not be rewound (tracker still at blue score {})",
++                    active.last_blue_score
++                ));
++            }
++        }
++
++        // Chain blocks above the last applied one, newest first. After a rewind this includes blocks below the split point.
++        let mut blocks = Vec::new();
++        for block in self.reachability_service.default_backward_chain_iterator(new_sink) {
++            let blue_score = self.ghostdag_store.get_blue_score(block).map_err(|e| e.to_string())?;
++            if blue_score <= active.last_blue_score {
++                break;
++            }
++            blocks.push((block, blue_score));
++        }
++
++        for (block, blue_score) in blocks.into_iter().rev() {
++            let diff = self.utxo_diffs_store.get(block).map_err(|e| e.to_string())?;
++            active.tracker.apply_virtual_diff(block, blue_score, diff.remove.keys(), diff.add.iter()).map_err(|e| e.to_string())?;
++            active.last_blue_score = blue_score;
++            active.blocks_applied += 1;
++            if active.blocks_applied % LOG_INTERVAL_BLOCKS == 0 {
++                let m = active.tracker.metrics();
++                info!(
++                    "epmt-shadow: blocks={} reorgs={} ep={} bs={} p50={:.1}us p99={:.1}us max_ep_muts={} commit={}",
++                    m.blocks_applied,
++                    m.reorgs_handled,
++                    m.epoch_id,
++                    m.last_blue_score,
++                    m.p50_block_us,
++                    m.p99_block_us,
++                    m.max_epoch_gross_mutations,
++                    Hash::from_bytes(m.utxo_commitment)
++                );
++            }
++        }
++        Ok(())
++    }
++}
+diff --git a/consensus/src/pipeline/virtual_processor/mod.rs b/consensus/src/pipeline/virtual_processor/mod.rs
+index 1909d6b..9b7f3f3 100644
+--- a/consensus/src/pipeline/virtual_processor/mod.rs
++++ b/consensus/src/pipeline/virtual_processor/mod.rs
+@@ -1,4 +1,5 @@
+ pub(crate) mod bounds;
++mod epmt_shadow;
+ pub mod errors;
+ mod processor;
+ mod utxo_inquirer;
+diff --git a/consensus/src/pipeline/virtual_processor/processor.rs b/consensus/src/pipeline/virtual_processor/processor.rs
+index ce87653..7ed3db1 100644
+--- a/consensus/src/pipeline/virtual_processor/processor.rs
++++ b/consensus/src/pipeline/virtual_processor/processor.rs
+@@ -82,6 +82,7 @@ use kaspa_smt_store::processor::SmtReadBounds;
+ use once_cell::unsync::Lazy;
+ 
+ use super::bounds::SeqCommitBounds;
++use super::epmt_shadow::EpmtShadow;
+ use super::errors::{PruningImportError, PruningImportResult};
+ use crossbeam_channel::{Receiver as CrossbeamReceiver, Sender as CrossbeamSender};
+ use itertools::Itertools;
+@@ -176,6 +177,9 @@ pub struct VirtualStateProcessor {
+ 
+     // Mining Rule
+     _mining_rules: Arc<MiningRules>,
++
++    // E-PMT shadow commitment (`--epmt-shadow`), `None` when the flag is off
++    pub(super) epmt_shadow: Option<EpmtShadow>,
+ }
+ 
+ impl VirtualStateProcessor {
+@@ -193,7 +197,11 @@ impl VirtualStateProcessor {
+         notification_root: Arc<ConsensusNotificationRoot>,
+         counters: Arc<ProcessingCounters>,
+         mining_rules: Arc<MiningRules>,
++        epmt_shadow_pin_depth: Option<u16>,
+     ) -> Self {
++        // The shadow store lives inside this consensus instance's directory, so each instance has its own
++        // and it is deleted together with the instance
++        let epmt_shadow = epmt_shadow_pin_depth.map(|pin_depth| EpmtShadow::new(pin_depth, db.path().join("epmt-shadow"), params));
+         Self {
+             receiver,
+             pruning_sender,
+@@ -246,6 +254,7 @@ impl VirtualStateProcessor {
+             smt_metadata_store: storage.smt_metadata_store.clone(),
+             _mining_rules: mining_rules,
+             finality_depth: params.finality_depth(),
++            epmt_shadow,
+         }
+     }
+ 
+@@ -331,6 +340,9 @@ impl VirtualStateProcessor {
+             )
+             .expect("all possible rule errors are unexpected here");
+ 
++        // E-PMT shadow: observes the chain change committed above; consensus state and headers are unaffected
++        self.epmt_shadow_advance(new_sink, &chain_path);
++
+         let compact_sink_ghostdag_data = if let Some(sink_ghostdag_data) = Lazy::get(&sink_ghostdag_data) {
+             // If we had to retrieve the full data, we convert it to compact
+             sink_ghostdag_data.to_compact()
+diff --git a/kaspad/src/args.rs b/kaspad/src/args.rs
+index ca22913..71ba6c6 100644
+--- a/kaspad/src/args.rs
++++ b/kaspad/src/args.rs
+@@ -100,6 +100,9 @@ pub struct Args {
+     pub rocksdb_preset: Option<String>,
+     pub rocksdb_wal_dir: Option<String>,
+     pub rocksdb_cache_size: Option<usize>,
++
++    pub epmt_shadow: bool,
++    pub epmt_shadow_pin_depth: u16,
+ }
+ 
+ impl Default for Args {
+@@ -157,6 +160,8 @@ impl Default for Args {
+             rocksdb_preset: None,
+             rocksdb_wal_dir: None,
+             rocksdb_cache_size: None,
++            epmt_shadow: false,
++            epmt_shadow_pin_depth: 0,
+         }
+     }
+ }
+@@ -179,6 +184,8 @@ impl Args {
+         config.externalip = self.externalip.map(|v| v.normalize(config.default_p2p_port()));
+         config.ram_scale = self.ram_scale;
+         config.retention_period_days = self.retention_period_days;
++        config.epmt_shadow = self.epmt_shadow;
++        config.epmt_shadow_pin_depth = self.epmt_shadow_pin_depth;
+ 
+         #[cfg(feature = "devnet-prealloc")]
+         if let Some(num_prealloc_utxos) = self.num_prealloc_utxos {
+@@ -471,6 +478,15 @@ a large RAM (~64GB) can set this value to ~3.0-4.0 and gain superior performance
+                 .help("RocksDB block cache size in MB. Default: 256MB for HDD preset (scales with --ram-scale). \
+                        Increase for public RPC nodes with heavy query loads. Example: --rocksdb-cache-size=2048 for 2GB cache.")
+         )
++        .arg(arg!(--"epmt-shadow" "Compute a shadow-mode E-PMT UTXO commitment inside the virtual processor (never committed to headers, never used by consensus)").env("KASPAD_EPMT_SHADOW"))
++        .arg(
++            Arg::new("epmt-shadow-pin-depth")
++                .long("epmt-shadow-pin-depth")
++                .env("KASPAD_EPMT_SHADOW_PIN_DEPTH")
++                .require_equals(true)
++                .value_parser(clap::value_parser!(u16).range(0..=24))
++                .help("E-PMT pinned-subtree depth for --epmt-shadow (0 = auto by UTXO count, or 1 to 24, default 0)."),
++        )
+         ;
+ 
+     #[cfg(feature = "devnet-prealloc")]
+@@ -564,6 +580,8 @@ impl Args {
+             rocksdb_preset: m.get_one::<String>("rocksdb-preset").cloned().or(defaults.rocksdb_preset),
+             rocksdb_wal_dir: m.get_one::<String>("rocksdb-wal-dir").cloned().or(defaults.rocksdb_wal_dir),
+             rocksdb_cache_size: m.get_one::<usize>("rocksdb-cache-size").cloned().or(defaults.rocksdb_cache_size),
++            epmt_shadow: arg_match_unwrap_or::<bool>(&m, "epmt-shadow", defaults.epmt_shadow),
++            epmt_shadow_pin_depth: arg_match_unwrap_or::<u16>(&m, "epmt-shadow-pin-depth", defaults.epmt_shadow_pin_depth),
+         };
+ 
+         if arg_match_unwrap_or::<bool>(&m, "enable-mainnet-mining", false) {

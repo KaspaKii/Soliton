@@ -1,0 +1,20 @@
+[package]
+name = "kaspa-epmt-virtual-hook"
+version = "0.9.9"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Shadow-mode E-PMT hook for the rusty-kaspa virtual processor at commit 68cf8a5, behind --epmt-shadow; the header is unchanged"
+
+[features]
+default = ["rocksdb"]
+rocksdb = ["kaspa-epmt/rocksdb"]
+
+[dependencies]
+kaspa-epmt = { path = "../../../crates/kaspa-epmt" }
+# Pin to rusty-kaspa commit 68cf8a5 (or swap to local path inside a rusty-kaspa checkout):
+kaspa-consensus-core = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "68cf8a5" }
+kaspa-hashes = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "68cf8a5" }
+
+[workspace]
+members = ["."]

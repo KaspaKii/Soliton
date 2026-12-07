@@ -1,0 +1,183 @@
+{
+  "spec_version": "2.4",
+  "source": "epmt_vectors.json",
+  "epoch_width": 5,
+  "ghostdag_k": 3,
+  "carriers": [
+    {
+      "carrier_index": 0,
+      "carrier_block_hash": "816715b2841e010d67c18bb299b3a2112ccfe3a526ef9b567a75418b60428bfc",
+      "carrier_blue_score": 1,
+      "parent_block_hash": "2949f1cdfdbf2c1ad8ba9400803a454ffc279814363abf8d8eec1f7a8f9672e8",
+      "parent_blue_score": 0,
+      "parent_epoch_id": 0,
+      "candidate_parent_blue_scores": [
+        0
+      ],
+      "carried_utxo_commitment": "4f2a195d3a22b247e0dab45fdcdcb294dce65afad9c17b76b82b6f80afc7c56e",
+      "carried_epoch_opening": "b8898630b013b3cf07bc7d33ff46e7f6ba5b0e4942af2b5aa58667b164983546e5d40073691f6356451fb47479929c992a00000000004d0d000000002949f1cdfdbf2c1ad8ba9400803a454ffc279814363abf8d8eec1f7a8f9672e80000000000000000fe8c25719c830192dc45e26a23d3bf7578e2cca5d7a78eec824b296eb3582a7c597db456795b9c831c72cc9105380f6afe8c25719c830192dc45e26a23d3bf7578e2cca5d7a78eec824b296eb3582a7c597db456795b9c831c72cc9105380f6a"
+    },
+    {
+      "carrier_index": 1,
+      "carrier_block_hash": "a28e9597d463644824e178c66619831237a86fbe3f02292576d14f94a57dc77d",
+      "carrier_blue_score": 2,
+      "parent_block_hash": "816715b2841e010d67c18bb299b3a2112ccfe3a526ef9b567a75418b60428bfc",
+      "parent_blue_score": 1,
+      "parent_epoch_id": 0,
+      "candidate_parent_blue_scores": [
+        1
+      ],
+      "carried_utxo_commitment": "5e5d5185db9d7863429d1417c81b8a5e48b6bff7dd95d69551f7834d41e4ad7d",
+      "carried_epoch_opening": "b8898630b013b3cf07bc7d33ff46e7f6ba5b0e4942af2b5aa58667b164983546e5d40073691f6356451fb47479929c992a00000000004d0d000000002949f1cdfdbf2c1ad8ba9400803a454ffc279814363abf8d8eec1f7a8f9672e80000000000000000fe8c25719c830192dc45e26a23d3bf7578e2cca5d7a78eec824b296eb3582a7c597db456795b9c831c72cc9105380f6a89273b578a0f1c9e6790c23c9d9d85b3745d32ef713814f854f931d3505e40438e94e7f7c869b84bcc53e572645a4e26"
+    },
+    {
+      "carrier_index": 2,
+      "carrier_block_hash": "83f5503317f4bc60edcb5e0dc9c5877601923c0d9a3848cde57beadcd6c1cbac",
+      "carrier_blue_score": 4,
+      "parent_block_hash": "a28e9597d463644824e178c66619831237a86fbe3f02292576d14f94a57dc77d",
+      "parent_blue_score": 2,
+      "parent_epoch_id": 0,
+      "candidate_parent_blue_scores": [
+        3
+      ],
+      "carried_utxo_commitment": "d09dc244a18bd23f92599dfd2a93c635e881e870fee6eaf55f41e8dca6cfc2aa",
+      "carried_epoch_opening": "b8898630b013b3cf07bc7d33ff46e7f6ba5b0e4942af2b5aa58667b164983546e5d40073691f6356451fb47479929c992a00000000004d0d000000002949f1cdfdbf2c1ad8ba9400803a454ffc279814363abf8d8eec1f7a8f9672e80000000000000000fe8c25719c830192dc45e26a23d3bf7578e2cca5d7a78eec824b296eb3582a7c597db456795b9c831c72cc9105380f6ab230066bc2e859b4b388148734eeb93ebe881933c13eb2305ffca7f16725cac8c962fa9cf610ae281f86bede51207972"
+    },
+    {
+      "carrier_index": 3,
+      "carrier_block_hash": "83cc04d796b117336fc0fefe428e145f063142e907dabee62f2a9c91bb17c157",
+      "carrier_blue_score": 5,
+      "parent_block_hash": "83f5503317f4bc60edcb5e0dc9c5877601923c0d9a3848cde57beadcd6c1cbac",
+      "parent_blue_score": 4,
+      "parent_epoch_id": 0,
+      "candidate_parent_blue_scores": [
+        4
+      ],
+      "carried_utxo_commitment": "89e661f357b728a1b15dc5a2d759cb9e602ad1b6f9b646f4ca1b6725aeebdb35",
+      "carried_epoch_opening": "b8898630b013b3cf07bc7d33ff46e7f6ba5b0e4942af2b5aa58667b164983546e5d40073691f6356451fb47479929c992a00000000004d0d000000002949f1cdfdbf2c1ad8ba9400803a454ffc279814363abf8d8eec1f7a8f9672e80000000000000000fe8c25719c830192dc45e26a23d3bf7578e2cca5d7a78eec824b296eb3582a7c597db456795b9c831c72cc9105380f6af3b34f2b2c08908e05a52652f82a391c313b988b5d06f0ac2f8655dc72bb5660bd5f205f9639aa1bbc005c6ca9a32455"
+    },
+    {
+      "carrier_index": 4,
+      "carrier_block_hash": "b1274083fc0dd634b1b975ca9003ce4b2caf28a3c7f676a39bd8cdfef653ab5f",
+      "carrier_blue_score": 6,
+      "parent_block_hash": "83cc04d796b117336fc0fefe428e145f063142e907dabee62f2a9c91bb17c157",
+      "parent_blue_score": 5,
+      "parent_epoch_id": 1,
+      "candidate_parent_blue_scores": [
+        5,
+        4
+      ],
+      "carried_utxo_commitment": "a28e8b3ba671fd0d6d578210b1e596fa2ba2fc3bbd49f85f9b8071060d6a7e3b",
+      "carried_epoch_opening": "b8898630b013b3cf07bc7d33ff46e7f6ba5b0e4942af2b5aa58667b164983546e5d40073691f6356451fb47479929c992a00000000004d0d000000002949f1cdfdbf2c1ad8ba9400803a454ffc279814363abf8d8eec1f7a8f9672e800000000000000001a631a4768f857b0196ea0acf6b7f0a05daab3642c8e2cfa39102b202eae40b5886e562cb6a378547d3f0b5fc3aab0d8fe8c25719c830192dc45e26a23d3bf7578e2cca5d7a78eec824b296eb3582a7c597db456795b9c831c72cc9105380f6a"
+    },
+    {
+      "carrier_index": 5,
+      "carrier_block_hash": "4cf77bd84bdcd86f2fbb5c53ed73f4bf098e4b8b36db7c19a7b9a1f2bdc43ee2",
+      "carrier_blue_score": 9,
+      "parent_block_hash": "b1274083fc0dd634b1b975ca9003ce4b2caf28a3c7f676a39bd8cdfef653ab5f",
+      "parent_blue_score": 6,
+      "parent_epoch_id": 1,
+      "candidate_parent_blue_scores": [
+        8
+      ],
+      "carried_utxo_commitment": "4d6cca77489abf67a9db4e2c6b2e95f86f18745d0cea3e72ffdac005961484d7",
+      "carried_epoch_opening": "b8898630b013b3cf07bc7d33ff46e7f6ba5b0e4942af2b5aa58667b164983546e5d40073691f6356451fb47479929c992a00000000004d0d000000002949f1cdfdbf2c1ad8ba9400803a454ffc279814363abf8d8eec1f7a8f9672e800000000000000001a631a4768f857b0196ea0acf6b7f0a05daab3642c8e2cfa39102b202eae40b5886e562cb6a378547d3f0b5fc3aab0d835cddfea7da613b531d51e09a1f83459183182a240e49017c8dcb12239b5282ae978eafd16533ab284bd37523cf42675"
+    },
+    {
+      "carrier_index": 6,
+      "carrier_block_hash": "411ed847b65800c3c5fdc2a4548a9a802f672974a4598a8ea717fa6b54417acd",
+      "carrier_blue_score": 10,
+      "parent_block_hash": "4cf77bd84bdcd86f2fbb5c53ed73f4bf098e4b8b36db7c19a7b9a1f2bdc43ee2",
+      "parent_blue_score": 9,
+      "parent_epoch_id": 1,
+      "candidate_parent_blue_scores": [
+        9
+      ],
+      "carried_utxo_commitment": "215b29d1355c7d5b8294ef02f44a33e3de997aa11fe8a0027fab9ce251d350ce",
+      "carried_epoch_opening": "b8898630b013b3cf07bc7d33ff46e7f6ba5b0e4942af2b5aa58667b164983546e5d40073691f6356451fb47479929c992a00000000004d0d000000002949f1cdfdbf2c1ad8ba9400803a454ffc279814363abf8d8eec1f7a8f9672e800000000000000001a631a4768f857b0196ea0acf6b7f0a05daab3642c8e2cfa39102b202eae40b5886e562cb6a378547d3f0b5fc3aab0d8e1e1734e22f0d88e87c09a4d9412680c40e61f8937ee995a38d08f7996818a1b3e43f356a5cd499d98e8ddf99b81e4cc"
+    },
+    {
+      "carrier_index": 7,
+      "carrier_block_hash": "3e90e5f47c5321af959c6c7167e28873e18bb94e0207280b0020c7ea75f23836",
+      "carrier_blue_score": 11,
+      "parent_block_hash": "411ed847b65800c3c5fdc2a4548a9a802f672974a4598a8ea717fa6b54417acd",
+      "parent_blue_score": 10,
+      "parent_epoch_id": 2,
+      "candidate_parent_blue_scores": [
+        10,
+        9
+      ],
+      "carried_utxo_commitment": "5b706ed90e1685527a437ca7398a1dee28b2a6859f07d521bf4bfbcc3ecccd73",
+      "carried_epoch_opening": "240032190d5f1faa5af8d5bc83bbd2849f7ffebab45ac316245305191926ef763cc353e14817cc0ad4ffa17f59574ea332000000000015100000000083cc04d796b117336fc0fefe428e145f063142e907dabee62f2a9c91bb17c15705000000000000001d92369d9d26b8e5fdefe9bfd2455c8878b3f799d428828d0c24128c0e7f6e489b14c29cbca7474b7bedff6fe7ea6961fe8c25719c830192dc45e26a23d3bf7578e2cca5d7a78eec824b296eb3582a7c597db456795b9c831c72cc9105380f6a"
+    },
+    {
+      "carrier_index": 8,
+      "carrier_block_hash": "b92189de2104a9bca534b9cd538e8bcb08bce19c7d44ec38c8f4c18c1bbea839",
+      "carrier_blue_score": 13,
+      "parent_block_hash": "3e90e5f47c5321af959c6c7167e28873e18bb94e0207280b0020c7ea75f23836",
+      "parent_blue_score": 11,
+      "parent_epoch_id": 2,
+      "candidate_parent_blue_scores": [
+        12,
+        9
+      ],
+      "carried_utxo_commitment": "afe7d0576269b8e9b784b7dbfe682a0358132a8ac066578610869ca843d84d5f",
+      "carried_epoch_opening": "240032190d5f1faa5af8d5bc83bbd2849f7ffebab45ac316245305191926ef763cc353e14817cc0ad4ffa17f59574ea332000000000015100000000083cc04d796b117336fc0fefe428e145f063142e907dabee62f2a9c91bb17c15705000000000000001d92369d9d26b8e5fdefe9bfd2455c8878b3f799d428828d0c24128c0e7f6e489b14c29cbca7474b7bedff6fe7ea69610d0a1b2f87d34b6d1254acdfb79724ae428f86748382218a1652256479a6f00026831f578aea4f5ee9b35f50275232bf"
+    },
+    {
+      "carrier_index": 9,
+      "carrier_block_hash": "85dccf14badb9784fafd0c8d3af403ae9a114d95ceabff4a19dbc6842d2bcca1",
+      "carrier_blue_score": 15,
+      "parent_block_hash": "b92189de2104a9bca534b9cd538e8bcb08bce19c7d44ec38c8f4c18c1bbea839",
+      "parent_blue_score": 13,
+      "parent_epoch_id": 2,
+      "candidate_parent_blue_scores": [
+        14
+      ],
+      "carried_utxo_commitment": "9f3ef8ee9ba1ad2acc70d4aa983ddca67af488bda391bf2d96d60f68e7cd0663",
+      "carried_epoch_opening": "240032190d5f1faa5af8d5bc83bbd2849f7ffebab45ac316245305191926ef763cc353e14817cc0ad4ffa17f59574ea332000000000015100000000083cc04d796b117336fc0fefe428e145f063142e907dabee62f2a9c91bb17c15705000000000000001d92369d9d26b8e5fdefe9bfd2455c8878b3f799d428828d0c24128c0e7f6e489b14c29cbca7474b7bedff6fe7ea6961ab61866dbd415e66a30371cb257bc6556f9f3b831e60eae11c467ee3f2ef9344e789155670a0a7fc9a0d9d044ab31d39"
+    },
+    {
+      "carrier_index": 10,
+      "carrier_block_hash": "a531fe95092c1399f4be62abd9da657adad8d30620c0e525635dc8a33260ff53",
+      "carrier_blue_score": 16,
+      "parent_block_hash": "85dccf14badb9784fafd0c8d3af403ae9a114d95ceabff4a19dbc6842d2bcca1",
+      "parent_blue_score": 15,
+      "parent_epoch_id": 3,
+      "candidate_parent_blue_scores": [
+        15,
+        14
+      ],
+      "carried_utxo_commitment": "f16f76fc8d0c6d98e5491fa0c34bb303ced8a768a8ea75a660156dcf1e3e89f3",
+      "carried_epoch_opening": "0473d909eff0aa28590e912f2c29490a301e854250030aa372b57e537dc629660f5cff7e01248044bea6bb5b1680c99d380000000000f51100000000411ed847b65800c3c5fdc2a4548a9a802f672974a4598a8ea717fa6b54417acd0a0000000000000045555698573c040aeffefa13d46c649f7d88fcebe89800910073a3c6aec8872843651767fed70ca088039dcc3668b61dfe8c25719c830192dc45e26a23d3bf7578e2cca5d7a78eec824b296eb3582a7c597db456795b9c831c72cc9105380f6a"
+    },
+    {
+      "carrier_index": 11,
+      "carrier_block_hash": "7e801296127d7785e3d9734018f50d40d0f5490c994111628ca12b8b7aff12d8",
+      "carrier_blue_score": 17,
+      "parent_block_hash": "a531fe95092c1399f4be62abd9da657adad8d30620c0e525635dc8a33260ff53",
+      "parent_blue_score": 16,
+      "parent_epoch_id": 3,
+      "candidate_parent_blue_scores": [
+        16,
+        14
+      ],
+      "carried_utxo_commitment": "3e7009293c5c725f239ec89636a9bb73d205bdc82d178dad83ba9d08fd2d8923",
+      "carried_epoch_opening": "0473d909eff0aa28590e912f2c29490a301e854250030aa372b57e537dc629660f5cff7e01248044bea6bb5b1680c99d380000000000f51100000000411ed847b65800c3c5fdc2a4548a9a802f672974a4598a8ea717fa6b54417acd0a0000000000000045555698573c040aeffefa13d46c649f7d88fcebe89800910073a3c6aec8872843651767fed70ca088039dcc3668b61d00bbad0a2a6fe81631f4b82cc672c610699c7beba5b88757e12afc2ec31c5e3bdff78382fb6ce06dfb2fedfc3510db4d"
+    },
+    {
+      "carrier_index": 12,
+      "carrier_block_hash": "e5ed097a19258fdfefde093ea5455b3439077ae5ee8b1ab8fc64de0482ca57c7",
+      "carrier_blue_score": 18,
+      "parent_block_hash": "7e801296127d7785e3d9734018f50d40d0f5490c994111628ca12b8b7aff12d8",
+      "parent_blue_score": 17,
+      "parent_epoch_id": 3,
+      "candidate_parent_blue_scores": [
+        17,
+        14
+      ],
+      "carried_utxo_commitment": "10a8d6941dc1564e96d3d48a00f2c1d1b4062cd5119cb431711a7bc123d38589",
+      "carried_epoch_opening": "0473d909eff0aa28590e912f2c29490a301e854250030aa372b57e537dc629660f5cff7e01248044bea6bb5b1680c99d380000000000f51100000000411ed847b65800c3c5fdc2a4548a9a802f672974a4598a8ea717fa6b54417acd0a0000000000000045555698573c040aeffefa13d46c649f7d88fcebe89800910073a3c6aec8872843651767fed70ca088039dcc3668b61d698dfe9932a5d205d369e0479802f8036a0947b4d4ffd811d8a3e737bbf4156a726eea075215e03da9c189aa196e29c8"
+    }
+  ]
+}

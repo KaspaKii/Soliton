@@ -1,0 +1,57 @@
+[package]
+name = "kaspa-epmt-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kaspa-epmt = { path = "../crates/kaspa-epmt" }
+
+[[bin]]
+name = "decode_entry"
+path = "fuzz_targets/decode_entry.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "verify_proof"
+path = "fuzz_targets/verify_proof.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "hash_block_diff"
+path = "fuzz_targets/hash_block_diff.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "page_and_undo"
+path = "fuzz_targets/page_and_undo.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "snapshot_messages"
+path = "fuzz_targets/snapshot_messages.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "verify_delta_proof"
+path = "fuzz_targets/verify_delta_proof.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "verify_batch_proof"
+path = "fuzz_targets/verify_batch_proof.rs"
+test = false
+doc = false
+
+[workspace]
+members = ["."]

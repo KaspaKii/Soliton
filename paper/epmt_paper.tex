@@ -1,0 +1,707 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{xurl}
+\usepackage{microtype}
+\usepackage{graphicx}
+
+\hypersetup{colorlinks=true, linkcolor=blue!60!black, citecolor=blue!60!black, urlcolor=blue!60!black}
+\newtheorem{proposition}{Proposition}
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}
+\theoremstyle{definition}
+\newtheorem{goal}{Security goal}
+\theoremstyle{remark}
+\newtheorem*{remark}{Remark}
+
+\makeatletter
+% Code names and paths: typewriter, breakable after / and _.
+\def\rk@slash{/}\def\rk@us{\_}
+\DeclareRobustCommand{\rk}[1]{\texttt{\@tfor\rk@t:=#1\do{\rk@t\ifx\rk@t\rk@slash\allowbreak\fi\ifx\rk@t\rk@us\allowbreak\fi}}}
+\makeatother
+\emergencystretch=3em
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\title{\includegraphics[width=5cm]{kiilabs-logo.png}\\[2em]\textbf{Soliton: Hash-Based Coin-State Proofs for Post-Quantum Vaults on Kaspa}\\[0.6em]\large E-PMT, an epoch-pipelined canonical Patricia-Merkle commitment to the UTXO set}
+\author{KiiLabs}
+\date{December 2026 (Spec v2.4 revision 3, reference implementation v0.9.9)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A vault that holds coins under a post-quantum spending condition needs a post-quantum way to check coin state from block headers: that a coin is unspent, that it was spent, and in which block. Kaspa's header commitment, MuHash3072, proves nothing about a single coin, and its collision resistance rests on discrete logarithms, which Shor's algorithm breaks. Soliton specifies and implements the missing proofs: its commitment scheme, E-PMT, gives membership, non-membership and spent-or-created-in-block proofs against one 32-byte root built only from BLAKE2b, so it relies only on hash functions, which Shor's algorithm does not break. Soliton proves coin state at an epoch snapshot about 90 to 200 seconds old at 10 blocks per second (computed), and proves a spend or creation one chain block after the block that contains it. For a root that commits to an honestly computed state, we reduce the soundness of every proof to the collision resistance of BLAKE2b. The proofs measure about 1 to 2~KB; the 1,879-line verifier needs no standard library and runs as WebAssembly (tested under Node.js), so a wallet or a web page can embed it; and the verifiers accepted 0 of 106,637 tampered proofs (measured). A background fold updates the trie once per epoch, off the block-validation path, at the cost of a second store and about 7,700 lines of engine and adapter code; in a paced run on a synthetic workload at 10,000,000 coins, the mean fold took about 2.6\% of the 100-second epoch (measured, one run). Shadow mode needs no fork: Soliton's sidecar has followed a live Testnet-10 node beside an unmodified \rk{kaspad} in short runs, and its \rk{kaspad} patch builds on \rk{rusty-kaspa} \rk{68cf8a5} and passes that tree's consensus unit tests and a 1,100-block smoke test. The root fits the existing 32-byte \rk{utxo\_commitment} header field, and a coinbase soft fork or a header hard fork gives the proofs consensus weight; three questions are open before either: fold time at mainnet scale, undo depth and activation. Spending is out of scope: Kaspa's transaction signatures remain secp256k1.
+\end{abstract}
+
+\paragraph{Availability.} The specification (\rk{spec/KIP-EPMT-v2.4.md}), reference implementation and test vectors are published in the accompanying public repository. Copyright 2026 Stichting Kii Foundation. Licensed under MIT OR Apache-2.0, at your option. The KiiLabs logo is not covered by that licence.
+
+\section{Introduction}
+A vault holds coins under a spending condition built to resist theft, such as a delay in which the owner can still answer an unauthorised withdrawal. A vault is only as strong as its owner's view of the chain. The owner, a watchtower or a counterparty that accepts a vault coin as collateral must be able to tell, without a full node, that the coin is unspent, or that it was spent and in which block. They need proofs checked against block headers, and a vault built to survive a large quantum computer needs those proofs, like its spending condition, to rest on assumptions that Shor's algorithm does not break.
+
+Kaspa offers no such proofs today. Its block header carries a 32-byte \rk{utxo\_commitment} field (\rk{consensus/core/src/header.rs}, L165). Block validation compares it with the MuHash3072 multiset of the block's UTXO state (\rk{consensus/src/pipeline/virtual\_processor/utxo\_validation.rs}, \rk{verify\_expected\_utxo\_state})~\cite{rustykaspa}. MuHash3072~\cite{muhash} binds the whole set but proves nothing about a single coin, and its collision resistance reduces to discrete logarithms modulo a 3072-bit prime, which Shor's algorithm~\cite{shor} solves on a large fault-tolerant quantum computer. Lattice-based homomorphic hashes such as LtHash~\cite{lthash} avoid discrete logarithms but give no per-coin proofs either, and a 2026 analysis reports a collision attack on LtHash16 below its claimed 200-bit security level~\cite{lthash-attack}.
+
+Soliton specifies and implements those proofs. Its commitment scheme, E-PMT, is built only from BLAKE2b. A canonical Patricia-Merkle trie of the UTXO set yields per-coin membership and non-membership proofs, and the trie update stays off the block-validation path: a block commits only to hashes of its own UTXO diff, accumulated per epoch in a Merkle Mountain Range, and a background fold applies the previous epoch's netted changes to the trie once per epoch. One 32-byte root carries both kinds of proof: the state of a coin at an epoch snapshot, and whether a recent spend or creation happened in a named block.
+
+The proofs are small and the verifier is portable. A removal proof on a 10,000-change block is 1,197~B and an addition proof 2,083~B, and a 50-key batch proof is 55.7\% smaller than 50 single proofs. The 1,879-line verifier needs no standard library and runs as WebAssembly (tested under Node.js), so a wallet or a web page can embed it. The verifiers accepted 0 of 106,637 tampered proofs. These figures are measured; Section~\ref{sec:impl} gives the rest of the evidence.
+
+Soliton runs in shadow mode with no fork: its sidecar has followed a live Testnet-10 node beside an unmodified \rk{kaspad} (Section~\ref{sec:deploy}). Its root fits the existing 32-byte \rk{utxo\_commitment} field, and a coinbase soft fork or a header hard fork can enforce it (Section~\ref{sec:deploy}). Soliton proves coin state, not spending: Kaspa's transaction signatures remain secp256k1 (\rk{consensus/core/src/sign.rs}), and a vault's post-quantum spending condition is outside this paper's scope.
+
+We set out what a vault needs (Section~\ref{sec:vault}), specify the commitment to the byte (Section~\ref{sec:construction}), and define base, batch and event proofs, light-client verification and snapshot sync (Section~\ref{sec:proofs}). We prove every proof type sound by reduction to collision resistance (Section~\ref{sec:security}, Appendix~\ref{sec:goal-proofs}), measure a reference implementation (Section~\ref{sec:impl}, Appendices~\ref{sec:glance} and~\ref{sec:eval}), analyse the coinbase soft fork in an idealised model, and lay out three ways to anchor the root and the open work before enforcement (Sections~\ref{sec:deploy} and~\ref{sec:limits}, Appendix~\ref{app:deploy}). Appendix~\ref{sec:background} covers related designs.
+
+\section{What a Vault Needs from a UTXO Commitment}\label{sec:vault}
+Table~\ref{tab:vault} lists what a vault's owner, watchtower or counterparty must check about a vault coin. MuHash3072 gives no proof about a single coin; E-PMT gives a proof for every per-coin check but one. A \emph{light client} here is any party that holds block headers but not the UTXO set. Kinds: M measured, C computed, R from reading the code or the construction.
+
+\begin{table}[!htbp]
+\centering
+\small
+\begin{tabular}{@{}P{0.25\textwidth}P{0.2\textwidth}P{0.4\textwidth}P{0.07\textwidth}@{}}
+\toprule
+Need & MuHash3072 (today) & E-PMT (this proposal) & Kind \\
+\midrule
+Security that Shor's algorithm does not break & no: discrete logarithms, which Shor's algorithm breaks & collision resistance of BLAKE2b only; generic BHT collision cost $2^{128}$ for the 48-byte digests and $2^{85}$ for the 32-byte root (Section~\ref{sec:bounds}) & R \\
+Show that a vault coin is unspent & no per-coin proof & membership proof at the epoch snapshot, 876 to 1,999 blue-score units old at 10 BPS (Section~\ref{sec:baseproofs}); about 1~KB at 5,000 coins & C / M \\
+Show that a vault coin is gone & no per-coin proof & non-membership proof at the snapshot & R \\
+Prove a recent spend, for a watchtower alert & no per-coin proof & event proof of the removal in its block, from one chain block after that block until the fold moves it into the snapshot; 1,197~B in a 10,000-change block (Section~\ref{sec:eventproofs}) & M / R \\
+Show that a coin was not spent since the snapshot & no & no: event proofs show inclusion only & R \\
+A verifier a wallet or watchtower can run & not applicable & 1,879-line \rk{no\_std} Rust verifier, also built for WASM and run under Node.js (Section~\ref{sec:impl}) & M \\
+A root the chain enforces & yes, in the header & only after a coinbase soft fork or a header hard fork; in shadow mode, the operator's root (Section~\ref{sec:deploy}) & R \\
+Post-quantum spending & no: secp256k1 signatures & no: outside E-PMT & R \\
+\bottomrule
+\end{tabular}
+\caption{What a vault needs, against MuHash3072 and E-PMT.}\label{tab:vault}
+\end{table}
+
+\paragraph{Freshness.} Every spend is provable from one chain block after the spending block: an event proof shows it until the fold moves it into the snapshot, and a non-membership proof from then on (Section~\ref{sec:eventproofs}). No proof shows that a coin was \emph{not} spent since the snapshot; a watchtower that follows every block, through a full node or the E-PMT sidecar, sees each spend as it happens.
+
+\section{Construction (Spec v2.4, revision 3)}\label{sec:construction}
+One 32-byte value binds a canonical crit-bit Patricia-Merkle trie of the UTXO set at an epoch snapshot and two Merkle Mountain Ranges of the hashed block diffs since. The specification is normative.
+
+\subsection{Keys, entries and single-pass leaf hashing}
+Each UTXO key is its 36-byte outpoint $\text{key} = \text{txid}[32] \parallel \text{u32be}(\text{index})$ (288 bits, MSB first). Entries use a versioned encoding with one flags byte that covers every field serialized by \rk{rusty-kaspa}'s \rk{write\_utxo} (\rk{consensus/core/src/muhash.rs}, L55), including KIP-20 covenant IDs~\cite{kip20}:
+\begin{align*}
+\text{entry} &= \text{u8}(\texttt{0x01}) \parallel \text{u8}(\text{flags}) \parallel \text{u64le}(\text{amount}) \parallel \text{u64le}(\text{block\_daa\_score}) \\
+&\quad \parallel \text{u16le}(\text{spk\_version}) \parallel [\text{covenant\_id}[32] \text{ if } \text{flags} \mathbin{\&} \texttt{0x02}] \parallel \text{script}
+\end{align*}
+where bit~0 encodes \rk{is\_coinbase}, bit~1 encodes \rk{has\_covenant\_id}, and bits~2 to~7 must be zero.
+
+Each coin's leaf hash is computed once, on the block-validation path, branching only on $\ell = \text{len}(\text{entry})$:
+\begin{align*}
+\text{leaf}(\text{key}, \text{entry}) = \begin{cases}
+H[\texttt{KUTXO/leaf\_in}](\text{key}[36] \parallel \text{u32le}(\ell) \parallel \text{entry}) & \ell \le 88, \\
+H[\texttt{KUTXO/leaf\_h}](\text{key}[36] \parallel \text{u32le}(\ell) \parallel H[\texttt{KUTXO/rec}](\text{entry})) & \ell > 88.
+\end{cases}
+\end{align*}
+The 88-byte threshold makes the inline preimage fit one 128-byte BLAKE2b block ($36 + 4 + 88 = 128$). A Schnorr pay-to-public-key entry is 54~B and the same entry with a KIP-20 covenant ID is 86~B (computed from the encoding), so both take one compression.
+
+\subsection{Internal nodes, anchors and rate-derived epochs}
+\begin{align*}
+\text{node} &= H[\texttt{KUTXO/node}](\text{u16le}(d) \parallel \text{u48le}(c_L, b_L, c_R, b_R) \parallel L[48] \parallel R[48]) \tag*{\small(122~B, 1 comp.)} \\
+\text{base\_id} &= H[\texttt{KUTXO/base}](\text{base\_root}[48] \parallel \text{u48le}(\text{count}) \parallel \text{u48le}(\text{bytes})) \tag*{\small(60~B, 1 comp.)} \\
+\text{epoch\_anchor} &= H[\texttt{KUTXO/epoch}](\text{u64le}(\text{epoch\_id}) \parallel \text{base\_block\_hash}[32] \\
+&\quad \parallel \text{u64le}(\text{base\_blue\_score}) \parallel \text{base\_id}[48] \parallel \text{delta\_prev\_tail}[48]) \tag*{\small(144~B, 2 comp.)} \\
+\text{utxo\_commitment} &= H_{32}[\texttt{KUTXO/hdr}](\text{epoch\_anchor}[48] \parallel \text{delta\_curr\_tail}[48]) \tag*{\small(96~B, 1 comp.)}
+\end{align*}
+Here $c$ and $b$ are the coin count and entry-byte total of each child subtree, and $d$ is the crit-bit index at which the subtree's keys first differ.
+
+Epochs use integer division, $\text{epoch\_id}(B) = \lfloor \text{blue\_score}(B) / E \rfloor$, with
+\[
+E = 100 \times \text{BPS}, \qquad D_{\text{finality}} = 43{,}200 \times \text{BPS}, \qquad D_{\text{finality}} / E = 432.
+\]
+At 10~BPS ($k = 124$), $E = 1{,}000 > k + 1$. Because a chain block's blue score exceeds its selected parent's by at most $k + 1 < E$ (Appendix~\ref{sec:kaspa}), a valid chain block advances the epoch by $\Delta e \in \{0, 1\}$; the transition rule rejects $\Delta e \ge 2$ and any blue-score regression.
+
+\subsection{Per-block diff pages and the per-epoch Merkle Mountain Range}
+Each block's netted removals and additions are sorted by key and cut into pages of at most 16 events (\texttt{KUTXO/dpage}). The page hashes are committed by a balanced binary Merkle tree (\texttt{KUTXO/dnode}, an unpaired node is promoted unchanged), and $\text{diff\_root} = H[\texttt{KUTXO/droot}](\text{u32le}(n_{\text{rem}}) \parallel \text{u32le}(n_{\text{add}}) \parallel \text{page\_root}[48])$. Non-empty blocks are appended to a per-epoch MMR:
+\begin{align*}
+\text{mmr\_leaf}_i &= H[\texttt{KUTXO/mmr\_l}](\text{u64le}(i) \parallel \text{block\_hash}[32] \parallel \text{u64le}(\text{blue\_score}) \parallel \text{diff\_root}[48]) \tag*{\small(96~B, 1 comp.)} \\
+\text{mmr\_node}_h &= H[\texttt{KUTXO/mmr\_n}](\text{u8}(h) \parallel L[48] \parallel R[48]) \tag*{\small(97~B, 1 comp.)} \\
+\text{mmr\_root} &= H[\texttt{KUTXO/mmr\_r}](\text{u64le}(\text{leaf\_count}) \parallel \text{peaks}_{\text{highest}\to\text{lowest}})
+\end{align*}
+The root of the current epoch's MMR is \rk{delta\_curr\_tail}; the root of the previous epoch's is \rk{delta\_prev\_tail}. Averaged over the $E = 1{,}000$ appends of an epoch, an append costs 4.34 compressions per non-empty block (computed). An epoch has at most $E$ chain blocks, so the MMR holds at most $\lfloor \log_2(E+1) \rfloor$ peaks (9 at $E = 1{,}000$, 432~B; computed), which keeps copying the state per DAG branch cheap.
+
+\subsection{Block transition}\label{sec:transition}
+For each chain block, a node checks the blue-score and epoch rules, hashes the diff, and appends it to the current MMR. Within an epoch ($\Delta e = 0$) only \rk{delta\_curr\_tail} and the commitment change. At an opening block $O_{k+1}$ ($\Delta e = 1$), the diff of $O_{k+1}$ closes the previous delta $\Delta_{\text{prev}} = (O_k, O_{k+1}]$, the base trie becomes $\text{PMT}(S(O_k))$, the epoch anchor binds $O_k$'s hash and blue score, and the current MMR becomes the previous one. The trie $\text{PMT}(S(O_k))$ is obtained by netting the delta $(O_{k-1}, O_k]$ (cancelling add-then-remove pairs, rejecting remove-then-add of the same outpoint) and folding the survivors into $\text{PMT}(S(O_{k-1}))$. An implementation can run this fold in the background from $O_k$ onward, but the state after $O_{k+1}$ cannot be computed until it finishes.
+
+There is no epoch mutation cap. Every chain block's UTXO diff includes its selected parent's coinbase transaction (\rk{utxo\_validation.rs}, \rk{calculate\_utxo\_state}), which normally creates outputs, so an epoch that reached a cap would normally admit no further chain block and the chain would stop. Kaspa's own limits bound the churn: at most about 13,900 changes per merged block and about 3.44 million per chain block at 10 BPS, inside the verifier's limit of 262,144 diff pages (computed from \rk{rusty-kaspa}'s mass limits, Spec Section 12 item 3). A heavy epoch costs fold time and memory (Section~\ref{sec:limits}); it does not halt the chain.
+
+\subsection{Carried commitment (one-block lag)}\label{sec:lag}
+Write $S(B)$ for the E-PMT state after chain block $B$ and $C(S)$ for its 32-byte commitment. Every chain block's diff includes its selected parent's coinbase outputs (\rk{utxo\_validation.rs}, \rk{calculate\_utxo\_state}), which normally makes it non-empty, so $S(B)$'s current MMR normally holds a leaf with $B$'s own hash. That hash covers $B$'s header, including \rk{utxo\_commitment} (\rk{consensus/core/src/hashing/header.rs}, L20), and its transactions through \rk{hash\_merkle\_root} (L18; \rk{consensus/core/src/merkle.rs}, L6), including the coinbase payload (\rk{consensus/core/src/hashing/tx.rs}, L67). A rule that had each block carry $C(S(B))$ in either place therefore could not be met: a miner would need a fixed point of the block hash.
+
+The specification therefore has a chain block $B$ with selected parent $P$ carry $C(S(P))$, and validation compare the carried value with $C(S(P))$. A verifier takes $\text{epoch\_id} = \lfloor \text{blue\_score}(P)/E \rfloor$ from the selected parent (the argument \rk{parent\_blue\_score}). A light client that holds $B$'s header but not $P$'s does not know $\text{blue\_score}(P)$, and finding the selected parent needs the blue work of all of $B$'s parents. By Appendix~\ref{sec:kaspa}, $\text{blue\_score}(P)$ lies in $[\text{blue\_score}(B) - (k + 1), \text{blue\_score}(B) - 1]$, which meets at most two epochs because $E > k + 1$, so the specification lets such a verifier try $\text{blue\_score}(B) - 1$ and, if the range crosses an epoch boundary, the last blue score of the earlier epoch (\rk{carried\_parent\_blue\_scores} in the Rust, WASM and Python verifiers). Openings and base, batch and previous-epoch event proofs recompute the epoch anchor, which hashes the epoch, and a current-epoch event proof's committed block blue score must lie in the epoch tried, so at most one candidate verifies a given proof. A verifier that passes a $k$ smaller than the one in force can reject a valid proof; it cannot accept an invalid one (Appendix~\ref{sec:goal-proofs}, hypothesis (H3)).
+
+The carried commitment lags the MuHash3072 commitment in the same header by one chain block, so header replacement (Section~\ref{sec:deploy}, path 3) is not like-for-like. A node holds $C(S(P))$ before $B$ arrives, so checking $B$'s carried value hashes nothing of $B$'s diff, but $S(B)$ must be computed before any child of $B$ can be checked or built. In shadow mode no block carries the root: a sidecar's root at block $X$ is $C(S(X))$, verified with blue score $\text{blue\_score}(X)$. An MMR leaf that named the block by data fixed before it is mined would let a block carry its own state's commitment, at the cost of new encodings and vectors.
+
+\subsection{Initial state}
+The reference implementation (\rk{EpmtState::from\_genesis}, \rk{crates/kaspa-epmt/src/state.rs}) defines the state at a block $G$ with blue score $s_0$ and UTXO set $S_0$: $\text{epoch\_id} = \lfloor s_0 / E \rfloor$, base trie $\text{PMT}(S_0)$, base and opening block both $(G, s_0)$, both MMRs empty (root $D_{\text{EMPTY}}$), and a zero mutation counter, which is kept for metrics only. The test vectors start from such a state. Choosing $G$ and $S_0$ for activation on a running chain is part of the activation work (Section~\ref{sec:limits}).
+
+\section{Proofs for Vaults}\label{sec:proofs}
+Soliton defines three kinds of proof for a vault: base proofs of a coin's state at the epoch snapshot, batch proofs for many coins, and event proofs that a coin was spent or created in a named recent block. A verifier checks each against a commitment $C(S)$ and the blue score of the block whose state it covers (Section~\ref{sec:lag}).
+
+\subsection{Coin state at the epoch snapshot}\label{sec:baseproofs}
+A base proof authenticates membership or non-membership \emph{at the identified base snapshot} $(\text{base\_block\_hash}, \text{base\_blue\_score})$ bound inside a confirmed commitment. For a non-membership terminal the verifier chooses the inline ($\le 88$~B raw neighbour entry) or hashed ($> 88$~B, 48-byte record digest) neighbour format only from the neighbour entry's length field, never from a prover-supplied flag. The step count is at most 288 and split depths must strictly decrease.
+
+The state after a chain block in epoch $j + 1$ has base $S(O_j)$. The blue score of $O_j$ lies in $[jE, jE + k]$, because its selected parent is still in epoch $j - 1$ and a chain block adds at most $k + 1$ to its selected parent's blue score (Section~\ref{sec:construction}), and the block's own blue score lies in $[(j+1)E, (j+2)E)$. The snapshot is therefore between $E - k$ and $2E - 1$ blue-score units old: 876 to 1,999 at 10~BPS (computed). On Testnet-10 the blue score rose by about 10 a second (43,683 in 72.7 minutes, Appendix~\ref{sec:live}, measured), so the snapshot is about 90 to 200 seconds old.
+
+Deduplicated batch proofs share one 148~B preamble and a pre-order partial trie. On the 5,000-coin tree of the Python self-test, a 50-key batch proof is 22,038~B against 49,728~B for 50 single proofs, 55.7\% smaller (measured). The saving falls as the set grows. A single proof on that tree is about 1~KB (49,728~B over 50 proofs, computed). A proof's path follows the trie's depth, which grows about logarithmically with the number of coins for random keys (reasoned).
+
+\subsection{Spend and creation alerts}\label{sec:eventproofs}
+An event proof opens one diff page, its diff-Merkle path ($\lceil \log_2 \text{pages} \rceil$ hashes at most) and its MMR path (at most 17 hashes, 816~B, at $E = 1{,}000$; computed). On the 10,000-mutation burst block of the Python reference self-test, a removal proof measures 1,197~B and an addition proof 2,083~B (measured).
+
+\paragraph{Inclusion only.}
+A \rk{DeltaEventProof} proves \emph{only} that a removal or addition occurred in the identified block inside \rk{delta\_curr} or \rk{delta\_prev}. An \rk{Addition} proof does \emph{not} prove that the coin is still unspent in later blocks. Membership and non-membership are authenticated only at the base block of the committed state.
+
+A spend of a vault coin accepted by chain block $X$ enters $X$'s diff (\rk{utxo\_validation.rs}, \rk{calculate\_utxo\_state}). The event is in the current MMR of every state from $S(X)$ to the end of $X$'s epoch and in the previous-epoch MMR throughout the next; from the epoch after that, the fold has moved it into the base snapshot, where a non-membership proof shows the coin gone (the diff of an opening block belongs to the epoch it closes, Section~\ref{sec:transition}). On paths 2 and 3 of Section~\ref{sec:deploy}, $X$'s selected child carries $S(X)$, so an alert proof exists one chain block after $X$; in shadow mode a sidecar has $S(X)$ as soon as it has applied $X$ (reasoned from the construction).
+
+\subsection{Verifying against a header}\label{sec:lightclient}
+A light client checks a proof in four steps.
+\begin{enumerate}
+  \item It obtains the header of a block $B$ through Kaspa's header sync and decides that $B$ is on the selected chain it trusts (Section~\ref{sec:threat}).
+  \item It obtains the root that $B$ carries: under the coinbase soft fork, from $B$'s coinbase transaction and its Merkle path to the header's \rk{hash\_merkle\_root} (\rk{consensus/core/src/merkle.rs}); under header replacement, from \rk{utxo\_commitment}. In shadow mode no block carries a root, and the client takes one from an operator.
+  \item It computes the candidate blue scores of $B$'s selected parent with \rk{carried\_parent\_blue\_scores}: one, or two when the range crosses an epoch boundary.
+  \item It runs \rk{verify\_proof}, \rk{verify\_batch\_proof} or \rk{verify\_delta\_event\_proof} with each candidate. At most one verifies (Section~\ref{sec:lag}); the lag vectors check this in Rust, WASM and Python (Section~\ref{sec:impl}).
+\end{enumerate}
+The client learns that the proof matches the root bound to $B$'s header; whether that root is correct rests on enforcement (Section~\ref{sec:deploy}).
+
+\subsection{Pruning-point snapshot sync}\label{sec:sync}
+The same trie lets a node bootstrap. Because $E$ divides the finality depth, every pruning sample, and so every pruning point other than genesis, is an epoch opening block $P = O_k$ (Lemma~\ref{lem:pp}). $S(O_k)$ is the base snapshot of the states after the chain blocks of epoch $k + 1$, whose selected children carry their commitments (Section~\ref{sec:lag}). Verification of the pruning-point UTXO set therefore moves from the pruning point's own header, as in \rk{import\_pruning\_point\_utxo\_set} today (\rk{consensus/src/pipeline/virtual\_processor/processor.rs}, L1526), to a value carried one epoch later, which a syncing node holds because it downloads headers to the tip.
+
+The node verifies a 196-byte opening against the value carried by the selected child of a confirmed chain block $X$ in epoch $k + 1$, such as $X = O_{k+1}$, with parent blue score $\text{blue\_score}(X)$ and expected base block hash $P$. It then walks the trie top-down: each 170-byte expansion edge must hash to its parent with strictly increasing split depth, non-zero child counts, and child counts and byte totals that sum to the parent's; each leaf batch must have the committed count and byte total and strictly ascending keys, and must rebuild to the committed subtree hash. The result is $S(P)$, without replaying block diffs, with frontier memory bounded by a local cap (65,536 entries by default). We have run this path in process, against an honest simulated peer at 1,000,000 and 10,000,000 coins in the benchmark and, in a unit test, against a peer that times out and a peer that omits a record. To go on validating blocks the node also needs the rest of the E-PMT state, the previous epoch's MMR and delta log among it; transferring that state is open work (Section~\ref{sec:limits}).
+
+\section{Security}\label{sec:security}
+Against a root that commits to an honestly computed state, we prove every Soliton proof sound under one cryptographic assumption: the collision resistance of BLAKE2b (Appendix~\ref{sec:goal-proofs}).
+
+\subsection{Threat model}\label{sec:threat}
+
+\begin{itemize}
+  \item \textbf{Hash functions.} $H[\text{tag}]$ is BLAKE2b-384 and $H_{32}[\text{tag}]$ is BLAKE2b-256~\cite{blake2,blake2b}, each with a distinct 16-byte personalization tag per use. We treat the family as one collision-resistant function of (digest length, tag, message).
+  \item \textbf{Headers.} A verifier holds a header obtained through Kaspa's header sync (proof of work and GHOSTDAG ordering), knows the epoch width $E$ of that chain, and knows the blue score of the block whose state the commitment covers: for a commitment carried by a block, that is its selected parent's (Section~\ref{sec:lag}), and a verifier that holds only the carrying header tries at most two candidates. The security of header sync is out of scope.
+  \item \textbf{Adversary.} The adversary controls any number of snapshot and proof peers, can submit transactions and so choose outpoint keys only by grinding transaction ids, and may have a quantum computer that finds collisions at the generic BHT rate~\cite{bht}.
+  \item \textbf{Out of scope.} Consensus attacks by a majority of hash power, signature forgery, eclipse attacks during header sync, and denial of service beyond the local resource caps described in Section~\ref{sec:sync}.
+\end{itemize}
+
+\subsection{Binding and soundness}\label{sec:binding}
+
+\begin{proposition}[Binding of the commitment]\label{prop:binding}
+Fix $E$ and a blue score $s$, so that $\text{epoch\_id} = \lfloor s / E \rfloor$ is fixed. Let $\sigma = (S,\allowbreak \text{base\_block\_hash},\allowbreak \text{base\_blue\_score},\allowbreak \text{delta\_prev\_tail},\allowbreak \text{delta\_curr\_tail})$ and $\sigma'$ be two tuples, where $S$ and $S'$ are finite sets of (key, entry) pairs with distinct keys whose counts and byte totals fit in 48 bits. If $\sigma \ne \sigma'$ and both give the same \rk{utxo\_commitment}, then a collision of $H$ or $H_{32}$ can be computed from $\sigma$ and $\sigma'$ with a number of hash evaluations linear in $|S| + |S'|$.
+\end{proposition}
+
+Appendix~\ref{app:binding} gives the proof sketch. Appendix~\ref{sec:goal-proofs} proves the first three goals below, the third with a conditional liveness part, and states what it bounds for the fourth.
+
+\begin{goal}[Base-proof soundness]\label{goal:base}
+If \rk{verify\_proof} or \rk{verify\_batch\_proof} accepts a proof for key $K$ against a confirmed commitment with outcome \rk{Member}($e$) (respectively \rk{Absent}), then $(K, e)$ is in the base set of the committed state (respectively $K$ is not a key of that set), unless a collision of $H$ or $H_{32}$ is found.
+\end{goal}
+
+\begin{goal}[Event-proof soundness, inclusion only]\label{goal:delta}
+If \rk{verify\_delta\_event\_proof} accepts, the stated removal or addition occurred in the identified block in the stated epoch slot, unless a collision is found. It says nothing about later blocks.
+\end{goal}
+
+\begin{goal}[Snapshot recovery]\label{goal:sync}
+If snapshot sync returns a set against a confirmed commitment, that set equals the base set of the committed state unless a collision is found; and if at least one honest peer answers within the local caps, sync returns the set.
+\end{goal}
+
+\begin{goal}[Grinding]\label{goal:grind}
+Choosing outpoint keys with long shared prefixes, which requires grinding transaction ids, does not raise the per-block hashing cost, which does not depend on trie depth; a key created and spent within one epoch never reaches the trie; and the trie is updated once per epoch. Theorem~\ref{thm:grind} states what this bounds.
+\end{goal}
+
+\subsection{Generic and quantum bounds}\label{sec:bounds}
+The internal 48-byte digests have generic collision resistance of about $2^{192}$ classical and $2^{128}$ quantum (BHT~\cite{bht}) queries, and the 32-byte commitment output about $2^{128}$ classical and $2^{85}$ BHT queries. These are ideal-hash bounds, not a BLAKE2b-specific analysis; BHT assumes large quantum memory, so the quantum figures are conservative bounds, not known practical attacks. The 32-byte root sets a vault's level, because the proofs of Appendix~\ref{sec:goal-proofs} reduce a forgery to a collision of the hash family. Collision resistance, not second-preimage resistance, is the right measure, because an adversary influences honest preimages through the transactions it submits and, as a miner, the blocks it builds.
+
+\section{Implementation and Cost}\label{sec:impl}
+Soliton has a reference implementation in Python and Rust, and the evidence in this paper comes from running it. The verifiers accepted 0 of 106,637 mutated proofs; each of the seven fuzz targets ran for 30 minutes on v0.9.9 without a crash, about 774 million inputs in all; and with the aarch64 hashing the median per-block time is 0.66 to 0.68 times that of the portable path, and the 99th percentile 0.67 to 0.79 times (all measured, Appendix~\ref{sec:eval}).
+
+The implementation comprises a Python reference (\rk{python/epmt.py}) and Rust crates: \rk{kaspa-epmt} (state transition, hybrid storage, snapshot sync), \rk{kaspa-epmt-verify} (a \rk{no\_std} verifier that also compiles to WASM), a conformance crate, a shadow-mode sidecar, a bridge from \rk{kaspad}'s RPC (\rk{python/kaspad\_bridge.py}) and a benchmark. Python and Rust reproduce the same test vectors byte for byte (\rk{vectors/epmt\_vectors.json}, SHA-256 \rk{6a81e032\ldots6c01d}). A second file (\rk{vectors/epmt\_lag\_vectors.json}, SHA-256 \rk{adb99ba2\ldots1541f}) pairs each block of the vector chain with the commitment and opening it carries, its parent's blue score and the light-client candidates; Rust, WASM under Node.js and Python check that exactly one candidate verifies each carried opening. The conformance crate's two tests destructure \rk{rusty-kaspa}'s \rk{UtxoEntry} at \rk{68cf8a5} without a wildcard, so a new consensus field fails compilation, and round-trip the encoding.
+
+The Rust engine keeps the top $L$ trie levels in RAM as 72-byte nodes and lower subtrees in RocksDB pages. Every measurement here uses $L = 16$; when no depth is set, the \rk{kaspad} patch picks $L$ from 16 to 21 by coin count (\rk{crates/kaspa-epmt/src/hybrid.rs}, \rk{recommended\_pin\_depth}). A fold commits its pages in chunked write batches behind an in-progress marker, so a store torn by a crash is rejected on reopen. On cold restart the engine streams the pages in 1,024-page chunks, can re-hash them, and rejects a store whose rebuilt root does not match an expected \rk{base\_id}. For reorganizations it keeps a journal of inverse fold operations (37~B per added coin, 89~B per removed coin) over the last 8 folded epochs; a rewind beyond it returns \rk{UndoWindowUncovered} without changing any page (\rk{crates/kaspa-epmt/src/hybrid.rs}, \rk{rewind\_to\_before}). The script \rk{run\_v099\_gates.sh} names the commit it runs on, refuses a tree with uncommitted changes, and stops on any vector or Annex A mismatch (Appendix~\ref{app:repro}).
+
+Table~\ref{tab:cost} sets out what per-coin proofs cost a node, beside MuHash3072 in \rk{rusty-kaspa} \rk{68cf8a5}. It compares work, storage and code, not time: MuHash3072 was not timed, and Appendix~\ref{sec:eval} gives E-PMT's times as ratios. Appendix~\ref{sec:glance} gives the full comparison.
+
+\begin{table}[!htbp]
+\centering
+\small
+\begin{tabular}{@{}P{0.24\textwidth}P{0.2\textwidth}P{0.4\textwidth}P{0.08\textwidth}@{}}
+\toprule
+ & MuHash3072 (today) & E-PMT & Kind \\
+\midrule
+Background work & none & one fold per epoch that reads essentially every page; 0.81 (1M) or 2.50 (10M) compressions per change & R / M \\
+Extra storage & 384~B per block & 148.90~MiB of pages per 1M coins; undo journal 117.7~MiB (1M coins, 3,000 blocks) & R / M \\
+Delta logs & none & the current epoch's and ten kept for rewinds: up to about 13~GB at Kaspa's mass limit at 10 BPS, in RAM unless spilled to disk & C \\
+Code & about 420 lines & about 7,700 lines of engine and adapter, plus the 1,879-line verifier & M \\
+\bottomrule
+\end{tabular}
+\caption{What per-coin proofs cost a node, beside MuHash3072.}\label{tab:cost}
+\end{table}
+
+The fold moves work off the block-validation path; it does not remove it, and its cost grows with the number of coins (Appendix~\ref{sec:glance}). In a paced v0.9.9 run on this machine and workload, at 10,000,000 coins with one block every 100~ms, the mean fold took about 2.6\% of the 100-second epoch and the slowest block about an eighth of the block interval (measured, one run, Appendix~\ref{sec:eval}). This paper makes no claim that E-PMT uses more or less CPU time than MuHash3072. The extra work and code buy the per-coin proofs.
+
+\section{Anchoring the Root}\label{sec:deploy}
+Soliton computes the same 32-byte root on every deployment path; the paths differ in where the root is carried and who checks it. Each builds on the one before, and the first runs today. Appendix~\ref{app:deploy} gives the detail and the code paths.
+
+\paragraph{1. Shadow mode: no protocol change.} A sidecar beside an unmodified \rk{kaspad}, fed by a bridge over RPC, or an opt-in patch inside \rk{kaspad} computes E-PMT next to MuHash3072. The sidecar and bridge have followed a Testnet-10 node in short runs (Appendix~\ref{sec:live}), and the patch builds on \rk{rusty-kaspa} \rk{68cf8a5} and passes that tree's consensus unit tests and a smoke test of 1,100 simulated blocks with an epoch boundary and a reorganization. Proofs are anchored to the operator's root: a vault owner who runs the sidecar checks them directly, and a light client or watchtower trusts its source or compares several.
+
+\paragraph{2. Coinbase commitment: a soft fork.} Each chain block's coinbase payload carries the root of its selected parent's state, and upgraded nodes make a block with a missing or wrong root ineligible as a selected parent, as a wrong \rk{utxo\_commitment} is today (\rk{consensus/core/src/blockstatus.rs}, L18). This is the first path on which vault proofs carry consensus weight. A light client verifies the root through the coinbase transaction's Merkle path (Section~\ref{sec:lightclient}), which shows that the root is present and bound to the header; trust in its correctness rests on the enforcing hashrate. Appendix~\ref{sec:softfork} analyses the rule in an idealised model: among its conditions, the enforcing share, net of stalled hashrate, must stay above one half.
+
+\paragraph{3. Header replacement: a hard fork.} The root fits the existing 32-byte \rk{utxo\_commitment} field, so the header layout stays the same; the field commits to the selected parent's state, one chain block behind MuHash3072, and MuHash3072 leaves consensus.
+
+\paragraph{Order.} Shadow mode comes first: run on mainnet, it measures churn, fold time and reorganization depth. The soft fork then adds enforcement without touching the header, and header replacement can follow (Section~\ref{sec:limits}).
+
+\section{Open Work Before Enforcement}\label{sec:limits}
+This section lists, once each, what stands between shadow mode and a root the chain enforces. Three questions are open before any enforcement: fold time at mainnet scale (item~\ref{lim:fold}), undo depth (item~\ref{lim:undo}) and activation (item~\ref{lim:act}).
+\begin{enumerate}
+  \item \textbf{Status.} Soliton is published as a proposal. It has not been submitted to the Kaspa KIP repository or accepted by Kaspa's developers, and it has no KIP number.
+  \item \textbf{Review.} The design, the code and the proofs of Appendix~\ref{sec:goal-proofs} have not been externally reviewed. The proofs are not machine-checked and do not show that error paths cannot leave a transition half applied on a valid chain; fuzzing ran 30 minutes per target, and the verifier targets look for crashes only.
+  \item \textbf{Shadow mode.} Shadow mode is the path that runs today. Until a fork enforces the root, a proof is as good as the node that computed it (Section~\ref{sec:deploy}), and the short Testnet-10 runs cover only coins created after their start (Appendix~\ref{sec:live}).
+  \item\label{lim:fold} \textbf{Fold time at mainnet scale (open).} The state after an opening block waits for the previous epoch's fold, which reads essentially the whole page store. In a paced v0.9.9 run at 10,000,000 coins on the synthetic workload, the mean fold took about 2.6\% of the 100-second epoch (measured, one run); under the soft fork, a stall of more than about 12 seconds would start a red episode at every epoch boundary (Appendix~\ref{sec:softfork}, part 6). Shadow mode on mainnet measures fold time at mainnet scale and during catch-up.
+  \item\label{lim:undo} \textbf{Undo depth (open).} The undo journal covers 8 epochs, about 13 minutes at the nominal rate (computed), 54 times shorter than the 12-hour finality depth; a deeper reorganization needs a rebuild from a verified snapshot or a resync. The window is a setting (\rk{max\_undo\_epochs}, \rk{crates/kaspa-epmt/src/hybrid.rs} L34 and L1869): at the benchmark's churn at 10,000,000 coins the journal reached 133.3~MiB after 3,000 blocks, so 12 hours would take about 19~GiB by linear scaling (computed), plus those epochs' delta logs. The enforcement specification must set the depth a node supports.
+  \item\label{lim:act} \textbf{Activation (open).} The coinbase commitment is analysed by reasoning from the code and in an idealised zero-delay model, without delay, adversarial release timing or selfish mining against the rule. Activation by DAA score, as \rk{rusty-kaspa} schedules its hard forks (\rk{crescendo\_activation}, \rk{consensus/core/src/config/params.rs} L359), gives a soft fork no assurance of an enforcing share above one half, and no readiness signal exists. Competing branches that cross an epoch boundary each need their own fold, which can land on the critical path after a reorganization. Still to define: the tag, extra-data layout and activation signal; the initial state, which differs between branches, and a deadline for building the full trie; and how a node synced from a pruning point gets the state beyond the base set (Appendix~\ref{app:deploy}).
+  \item \textbf{Delta-log memory (partly mitigated).} With no mutation cap, an epoch's delta log grows with its churn, up to about 1.2 GB at Kaspa's transient-mass bound with blocks at 10 BPS (computed from the record sizes); the engine keeps the current epoch's log and the ten before it for rewinds (\rk{hybrid.rs}, \rk{EngineEpochCheckpoint}), up to about 13 GB if held in RAM (computed). The \rk{kaspad} patch spills each log above 64~MiB to disk, bounding the logs' accounted RAM at about 0.7 GiB (computed), and the engine folds a spilled log in partitions by first key byte: in a test a 30.0 MiB spill file folded with a peak heap of 2.09 MiB (measured, \rk{crates/kaspa-epmt/tests/spill\_fold\_memory.rs}). The sidecar and the benchmark do not spill, and disk files, the undo journal and page writes grow with churn.
+  \item \textbf{NEON hashing.} The aarch64 NEON hashing is the engine's only \rk{unsafe} code; tests check it against the portable code, and a defect in it would give wrong roots on aarch64 nodes only.
+  \item \textbf{Freshness.} Membership is proved as of the epoch snapshot, about 90 to 200 seconds old at 10 BPS; no proof shows that a coin was not spent since then (Section~\ref{sec:vault}).
+  \item \textbf{One-block lag.} A carried root lags MuHash3072 by one chain block, so header replacement is not like-for-like, and a light client without the selected parent's blue score tries up to two candidates (Section~\ref{sec:lag}).
+  \item \textbf{Scale.} Hash counts and sizes come from a synthetic workload at 1,000,000 and 10,000,000 coins. Measuring them, proof sizes included, at mainnet UTXO-set size and churn, and calibrating $E$, are next steps.
+  \item \textbf{Node integration.} A panic inside E-PMT stops the node, because \rk{kaspad}'s panic hook exits the process before the panic can be caught (\rk{core/src/panic.rs} L5 to L30, \rk{process::exit} at L29). The patch's initialization reads the UTXO set once, plus a counting pass when the pin depth is automatic.
+  \item \textbf{Snapshot sync.} Snapshot sync has run in process against simulated peers, and its peer-to-peer framing is still to be specified. Its liveness is conditional (Theorem~\ref{thm:sync}(c)): a peer is dropped for exceeding a local cap, a requested expansion depth above 12 makes the client reject an honest peer, and a request has no timeout.
+  \item \textbf{Block-rate changes.} Spec v2.4 assumes one fixed $E$ per chain; the reference implementation adds an epoch schedule with its own test vectors, which the specification does not yet define, and its activation trigger is open (\rk{docs/BPS\_HARD\_FORK\_TRANSITION.md}).
+\end{enumerate}
+
+\section{Conclusion}
+Soliton defines three proofs that a post-quantum vault needs and MuHash3072 cannot give: that a coin is in the UTXO set at a recent snapshot, that it is not, and that it was spent in a named recent block, all against one 32-byte root built only from BLAKE2b. The proofs are about 1 to 2~KB, their soundness reduces to the collision resistance of BLAKE2b, and a \rk{no\_std} verifier that runs as WebAssembly checks them. The price is a background fold each epoch, a second store, and about 7,700 lines of engine and adapter code where MuHash3072 needs about 420. Shadow mode needs no fork and nobody's agreement; run on mainnet, it measures churn, fold time and reorganization depth. Those measurements bring mainnet data to the fold-time and undo-depth questions of Section~\ref{sec:limits}, and with activation settled they are the basis for a proposal to enforce the root through a coinbase soft fork, with header replacement optional after it. The specification, the code and the test vectors are released under MIT or Apache-2.0.
+
+\begin{thebibliography}{10}
+\bibitem{rustykaspa} Kaspa developers. \emph{rusty-kaspa}, \url{https://github.com/kaspanet/rusty-kaspa}, commit \texttt{68cf8a5}, November 2026. Files cited: \rk{consensus/core/src/muhash.rs}, \rk{crypto/muhash/src/lib.rs}, \rk{consensus/core/src/header.rs}, \rk{consensus/core/src/hashing/\{header,tx\}.rs}, \rk{consensus/core/src/merkle.rs}, \rk{consensus/core/src/blockstatus.rs}, \rk{consensus/core/src/config/\{bps,constants,params\}.rs}, \rk{consensus/src/processes/\{pruning,coinbase\}.rs}, \rk{consensus/src/processes/ghostdag/protocol.rs}, \rk{consensus/src/pipeline/virtual\_processor/\{processor,utxo\_validation\}.rs}, \rk{consensus/core/src/sign.rs}, \rk{crypto/smt/src/lib.rs}, \rk{consensus/smt-store/src/lib.rs}, \rk{crypto/txscript/src/standard.rs}, \rk{rpc/service/src/service.rs}, \rk{core/src/kaspad\_env.rs}.
+\bibitem{muhash} M.~Bellare and D.~Micciancio. A New Paradigm for Collision-free Hashing. EUROCRYPT 1997.
+\bibitem{shor} P.~W.~Shor. Polynomial-Time Algorithms for Prime Factorization and Discrete Logarithms. SIAM J. Comput., 1997.
+\bibitem{lthash} K.~Lewi et al. Securing Update Propagation with Homomorphic Hashing (LtHash). IACR ePrint 2019/227.
+\bibitem{lthash-attack} R.~Ding, X.~Gong, H.~Jiang, and L.~Tang. Two-Bit Lifting for Ternary SIS: Polynomial-Time Collision Attacks on LtHash. IACR ePrint 2026/2083.
+\bibitem{kip20} M.~Sutton. KIP-20: Covenant IDs. \url{https://github.com/kaspanet/kips/blob/master/kip-0020.md}, status Active, May 2026.
+\bibitem{blake2} J.-P.~Aumasson, S.~Neves, Z.~Wilcox-O'Hearn, and C.~Winnerlein. BLAKE2: Simpler, Smaller, Fast as MD5. ACNS 2013, LNCS 7954, pp.~119 to 135.
+\bibitem{blake2b} M.-J.~Saarinen and J.-P.~Aumasson. The BLAKE2 Cryptographic Hash and MAC. RFC 7693, 2015.
+\bibitem{bht} G.~Brassard, P.~H{\o}yer, and A.~Tapp. Quantum Algorithm for the Collision Problem. arXiv:quant-ph/9705002, 1997; also LATIN 1998, LNCS 1380, pp.~163 to 169.
+\bibitem{bbf} D.~Boneh, B.~B{\"u}nz, and B.~Fisch. Batching Techniques for Accumulators with Applications to IOPs and Stateless Blockchains. IACR ePrint 2018/1188.
+\bibitem{utreexo} T.~Dryja. Utreexo: A Dynamic Hash-Based Accumulator Optimized for the Bitcoin UTXO Set. IACR ePrint 2019/611.
+\bibitem{smt} R.~Dahlberg, T.~Pulls, and R.~Peeters. Efficient Sparse Merkle Trees: Caching Strategies and Secure (Non-)Membership Proofs. IACR ePrint 2016/683.
+\end{thebibliography}
+
+\appendix
+\section{Comparison with MuHash3072}\label{sec:glance}
+Table~\ref{tab:glance} sets E-PMT beside MuHash3072 as \rk{rusty-kaspa} uses it today. The MuHash3072 column is read from \rk{rusty-kaspa} at \rk{68cf8a5} and was not timed, so the table compares what each scheme proves and stores, and the work and code it needs, not speed. E-PMT figures come from the benchmark in this repository on the synthetic workload of Appendix~\ref{sec:eval}, and E-PMT times are given only as ratios. Kinds: M measured, C computed, R from reading the code; ``indicative'' marks a ratio between separate runs.
+
+\begin{table}[!htbp]
+\centering
+\small
+\begin{tabular}{@{}P{0.22\textwidth}P{0.26\textwidth}P{0.35\textwidth}P{0.09\textwidth}@{}}
+\toprule
+ & MuHash3072 (today) & E-PMT (this proposal) & Kind \\
+\midrule
+Security rests on & discrete logarithms modulo a 3072-bit prime, which Shor's algorithm breaks & collision resistance of BLAKE2b (Section~\ref{sec:security}) & R \\
+State a block's commitment covers & the block's own UTXO state & its selected parent's state, one chain block behind (Section~\ref{sec:lag}) & R \\
+Proofs about single coins & none & membership, non-membership and batch proofs; inclusion of a change in a block & R \\
+Proof sizes & none & 1,197~B removal, 2,083~B addition (10,000-change block); 50-key batch 55.7\% below 50 single proofs & M \\
+Work per change & one keyed BLAKE2b, a ChaCha20 expansion to 384~B and a 3072-bit multiply; one modular inverse per block & 1.10 BLAKE2b compressions on the critical path, plus 0.81 (1M coins) or 2.50 (10M coins) in the background fold & R / M \\
+Background work per 1,000-block epoch & none & one fold that rewrites essentially the whole page store (65,536 pages at $L = 16$); with v0.9.9 the 10M fold took about 4.5 times as long as the 1M fold & R / M, indicative \\
+Snapshot check at sync & recompute the multiset of the imported set & recompute the root from the imported set and rebuild the verified page store, with a frontier of 8.7 to 9.5~KB & R / M \\
+Extra storage & 384~B per block & pages: 148.90~MiB (1M), 1,522~MiB (10M); undo journal after 3,000 blocks 117.7~MiB (1M), 133.3~MiB (10M) & R / M \\
+Delta logs & none & grow with an epoch's churn, with no cap; the current epoch's and the ten kept for rewinds reach about 13~GB at Kaspa's mass limit at 10 BPS, in RAM unless spilled to disk (the \rk{kaspad} patch spills each log above 64~MiB) & C / R \\
+Peak memory of the benchmark & not measured & 11.8 to 16.2~GB at 10M coins across runs of v0.9.9 (Appendix~\ref{sec:eval}) & M \\
+Consensus code & about 420 lines & about 7,700 lines (Appendix~\ref{sec:budget}) & M \\
+Reorgs & recompute from the parent block's multiset & undo journal of 8 epochs, about 13 minutes at 10 BPS & R \\
+Deployment & in consensus & shadow mode (no fork), coinbase soft fork or header hard fork (Section~\ref{sec:deploy}) & R \\
+\bottomrule
+\end{tabular}
+\caption{E-PMT beside MuHash3072. The MuHash3072 column is read from the code; it was not timed.}\label{tab:glance}
+\end{table}
+
+\paragraph{How to read it.} The fold moves work off the block-validation path; it does not remove it. It rewrites essentially the whole page store once per epoch: with v0.9.9 the 10-million-coin fold took about 4.5 times as long as the 1-million-coin fold (separate runs, indicative). In a paced v0.9.9 run on this machine and workload, the mean 10-million-coin fold took about 2.6\% of the 100-second epoch at 10 BPS (measured, one run, Appendix~\ref{sec:eval}). MuHash3072 was not timed, so this paper makes no claim that E-PMT uses more or less CPU time. In exchange for the extra code and background work, E-PMT gives per-coin proofs and a commitment that does not depend on discrete logarithms, one block later than MuHash3072.
+
+\section{Kaspa Background and Related Designs}\label{sec:background}
+\subsection{Kaspa's commitment, finality and pruning}\label{sec:kaspa}
+In \rk{rusty-kaspa} \rk{68cf8a5}, finality depth is $\text{BPS} \times 43{,}200$ blocks (\rk{FINALITY\_DURATION}, \rk{consensus/core/src/config/constants.rs}, L70; 12 hours at the nominal rate) and pruning depth is at least $\text{BPS} \times 108{,}000$ blocks (\rk{PRUNING\_DURATION}, L73, 30 hours; \rk{bps.rs}, \rk{pruning\_depth}). A chain block is a pruning sample if and only if $\lfloor \text{blue\_score} / \text{finality\_depth} \rfloor$ exceeds that of its selected parent (\rk{consensus/src/processes/pruning.rs}, \rk{is\_pruning\_sample}, L165), and pruning points are chosen among pruning samples or are genesis (\rk{expected\_header\_pruning\_point}). Each chain block's blue score exceeds its selected parent's by the number of its mergeset blues (\rk{consensus/src/processes/ghostdag/protocol.rs}, L153), which is at least 1 and at most $k + 1$ (L250).
+
+\subsection{Related designs}
+\emph{Multiset hashes} such as MuHash~\cite{muhash} and LtHash~\cite{lthash} update in constant time per element and are independent of order, but give no per-element proofs, and their security rests on algebraic assumptions. \emph{Accumulators in groups of unknown order}, for example RSA accumulators with batched membership proofs~\cite{bbf}, give constant-size commitments; RSA groups fall to Shor's algorithm, and class-group variants avoid a trusted setup but are likewise not hash-based. \emph{Hash-based forests} such as Utreexo~\cite{utreexo} keep a logarithmic-size representation of the UTXO set and move inclusion proofs into transactions; they target stateless validation rather than a per-header snapshot commitment. \emph{Sparse Merkle trees}~\cite{smt} are canonical and support membership and non-membership proofs; \rk{rusty-kaspa} \rk{68cf8a5} itself contains a 256-bit sparse Merkle tree (\rk{crypto/smt/src/lib.rs}) used for lane-keyed sequencing commitments (\rk{consensus/smt-store/src/lib.rs}), not for the UTXO set. \emph{Merkle Mountain Ranges} are append-only forests of perfect binary trees, used here to accumulate block diffs within an epoch.
+
+E-PMT combines a canonical path-compressed (crit-bit) Merkle trie, as in the sparse-tree family, with a deferred per-epoch update and per-block diff accumulators, so that the commitment changes on every block while the trie changes once per epoch.
+
+Kaspa mainnet runs at 10 blocks per second (BPS) (\rk{consensus/core/src/config/params.rs}, \rk{MAINNET\_PARAMS}). At commit \rk{68cf8a5}, \rk{rusty-kaspa} tabulates the GHOSTDAG parameter $k$ for 1 to 32 BPS (\rk{consensus/core/src/config/bps.rs}, \rk{ghostdag\_k}), and \rk{target\_time\_per\_block} in the same file requires BPS to divide 1,000, so only 1, 2, 4, 5, 8, 10, 20 and 25 BPS can be configured there. Other rates, including 32 and 100 BPS, are treated here as projections.
+
+\section{Proofs}\label{app:proofs}
+
+\subsection{Binding of the commitment}\label{app:binding}
+\begin{proof}[Proof of Proposition~\ref{prop:binding} (sketch)]
+The preimage of $H_{32}[\texttt{KUTXO/hdr}]$ is a fixed 96-byte string $(\text{epoch\_anchor},\allowbreak \text{delta\_curr\_tail})$: unequal preimages with equal outputs are a collision, so both components are equal. The anchor preimage is a fixed 144-byte encoding of $(\text{epoch\_id},\allowbreak \text{base\_block\_hash},\allowbreak \text{base\_blue\_score},\allowbreak \text{base\_id},\allowbreak \text{delta\_prev\_tail})$, so either a collision is found or all five are equal. The \rk{base\_id} preimage is a fixed 60-byte encoding of the root triple $(h, c, b)$, so either a collision is found or the root triples are equal.
+
+It remains to show that equal root triples imply $S = S'$ or yield a collision, by induction on $|S| + |S'|$. The count $c$ is equal, so both roots fall in the same case. If $c = 0$, both sets are empty. If $c = 1$, the root is a leaf hash whose tag ($\texttt{KUTXO/leaf\_in}$ or $\texttt{KUTXO/leaf\_h}$) is fixed by the explicit length $\ell$; equal outputs under different tags are a collision, and under the same tag the injective encoding $\text{key}[36] \parallel \text{u32le}(\ell) \parallel \cdot$ gives either a collision (of the leaf hash or of $\texttt{KUTXO/rec}$) or the same (key, entry). If $c \ge 2$, the root is a $\texttt{KUTXO/node}$ hash of a fixed 122-byte preimage holding $d$ and both child triples; either a collision is found or $d$ and the child triples are equal. The children are the triples of the non-empty halves of each set split at bit $d$, so the induction hypothesis applied to each half gives a collision or equal halves, and hence $S = S'$. Walking both tries costs hash evaluations linear in their sizes.
+\end{proof}
+
+\begin{remark}
+The MMR root preimage has a length fixed by its \rk{leaf\_count}, MMR leaf and node preimages have fixed lengths, and diff pages carry explicit counts that also enter \rk{diff\_root}. Theorem~\ref{thm:delta} below uses this to show that an accepted event proof opens a diff that the committed MMR holds.
+\end{remark}
+
+\subsection{Proofs of the security goals}\label{sec:goal-proofs}
+
+\paragraph{Method.} The proofs in this subsection reduce each goal to the collision resistance of the tagged BLAKE2b family, using the byte encodings of the specification (\rk{spec/KIP-EPMT-v2.4.md}) as implemented by the verifier (\rk{crates/kaspa-epmt-verify/src/lib.rs}, cited below as \rk{lib.rs}) and the snapshot client (\rk{crates/kaspa-epmt/src/snapshot.rs}, cited as \rk{snapshot.rs}) of reference implementation v0.9.9. Where a step rests on the code rather than on the specification, the line is cited. Where the code or the specification does not support a step, the theorem is stated conditionally.
+
+\paragraph{Hash family.} For a digest length $n \in \{256, 384\}$ bits and a tag $\tau$, write $H_{n,\tau}$ for BLAKE2b with an $n/8$-byte digest, no key, zero salt and the 16-byte personalization $\tau$ padded with zero bytes (\rk{lib.rs} L410 to L423), so that $H[\tau] = H_{384,\tau}$ and $H_{32}[\tau] = H_{256,\tau}$. Digest length and personalization both enter BLAKE2b's parameter block. RFC 7693~\cite{blake2b} defines only the digest-length and key-length fields of that block and leaves personalization to the BLAKE2 design document~\cite{blake2}, which is therefore the normative reference for the tag. The fifteen tags of the specification (Section 3.1) are distinct ASCII strings of at most 16 bytes with no zero byte, so their padded personalizations are distinct. A \emph{collision of the family} is a pair $(\tau, m) \ne (\tau', m')$ with $H_{n,\tau}(m) = H_{n,\tau'}(m')$ for the same $n$; equal outputs under different tags count.
+
+Every result below is an explicit reduction: from an accepting forgery and the honest state, an algorithm $B$ outputs a collision of the family, making at most the stated number of hash evaluations beyond those of the verifier and of the honest state. In the random-oracle model, where each $H_{n,\tau}$ is an independent random function, an experiment in which $q_{256}$ evaluations of 256-bit members and $q_{384}$ evaluations of 384-bit members are made in total, by the adversary, the honest parties and the verifier together, contains a collision with probability at most
+\[
+\varepsilon(q_{256}, q_{384}) = \frac{q_{256}(q_{256}-1)}{2^{257}} + \frac{q_{384}(q_{384}-1)}{2^{385}} .
+\]
+Each forgery bound below is therefore at most $\varepsilon$, which the 256-bit commitment output dominates: about $q^2/2^{257}$ for $q$ evaluations. Second-preimage resistance (about $q/2^{256}$ at the commitment level) would suffice only if the adversary could not influence any honest preimage; it can, by choosing its transactions and, as a miner, block contents, so we use collision resistance throughout. For quantum adversaries the generic collision rate for an $n$-bit random function is of order $q^3/2^n$, the BHT rate of the generic bounds of Section~\ref{sec:bounds}; we do not develop the quantum random-oracle model further.
+
+\paragraph{Encodings.} Table~\ref{tab:enc} lists every preimage that the verifier or the snapshot client recomputes.
+
+\begin{table}[!htbp]
+\centering
+\small
+\begin{tabular}{@{}P{0.15\textwidth}P{0.47\textwidth}P{0.13\textwidth}P{0.17\textwidth}@{}}
+\toprule
+Tag & Preimage & Bytes & \rk{lib.rs} \\
+\midrule
+\texttt{leaf\_in} & $\text{key}[36] \parallel \text{u32le}(\ell) \parallel \text{entry}[\ell]$, only if $\ell \le 88$ & $40 + \ell$ & L543 to L550, L947 to L953 \\
+\texttt{leaf\_h} & $\text{key}[36] \parallel \text{u32le}(\ell) \parallel v[48]$, only if $\ell > 88$ & 88 & L551 to L557, L954 to L960 \\
+\texttt{rec} & $\text{entry}[\ell]$ & $\ell$ & L552 \\
+\texttt{node} & $\text{u16le}(d) \parallel \text{u48le}(c_L, b_L, c_R, b_R) \parallel h_L \parallel h_R$ & 122 & L1017 to L1025 \\
+\texttt{empty}, \texttt{dempty} & empty string (constants $T_{\text{EMPTY}}$, $D_{\text{EMPTY}}$) & 0 & L62, L70 \\
+\texttt{base} & $h[48] \parallel \text{u48le}(c) \parallel \text{u48le}(b)$ & 60 & L562 to L568 \\
+\texttt{dpage} & removal or addition page (Spec Section 6) & $2 + 37c$ or $2 + 89c$ & L1643 \\
+\texttt{dnode} & $\text{u8}(\text{level}) \parallel L[48] \parallel R[48]$ & 97 & L673 to L679 \\
+\texttt{droot} & $\text{u32le}(n_{\text{rem}}) \parallel \text{u32le}(n_{\text{add}}) \parallel \text{page\_root}[48]$ & 56 & L1662 to L1666 \\
+\texttt{mmr\_l} & $\text{u64le}(i) \parallel \text{bh}[32] \parallel \text{u64le}(\text{bs}) \parallel \text{diff\_root}[48]$ & 96 & L608 to L620 \\
+\texttt{mmr\_n} & $\text{u8}(h) \parallel L[48] \parallel R[48]$ & 97 & L623 to L629 \\
+\texttt{mmr\_r} & $\text{u64le}(N) \parallel \text{peaks}[48 p]$, $p = \text{popcount}(N)$ & $8 + 48 p$ & L631 to L644 \\
+\texttt{epoch} & $\text{u64le}(e) \parallel \text{bbh}[32] \parallel \text{u64le}(\text{bbs}) \parallel \text{base\_id}[48] \parallel D_p[48]$ & 144 & L571 to L585 \\
+\texttt{hdr} ($n = 256$) & $A[48] \parallel D_c[48]$ & 96 & L588 to L593 \\
+\bottomrule
+\end{tabular}
+\caption{Preimage encodings (tag prefix \texttt{KUTXO/} omitted). Line numbers refer to the verifier crate at v0.9.9.}\label{tab:enc}
+\end{table}
+
+\begin{lemma}[Encodings]\label{lem:enc}
+(i) Each tag is used with exactly one preimage encoding, in the specification, in the honest construction and in every verifier path. (ii) Each encoding is injective. (iii) The choice between \texttt{KUTXO/leaf\_in} and \texttt{KUTXO/leaf\_h} is a function of the entry length $\ell$ alone, in the honest construction and in every verifier path. Consequently, if an honest hash and a hash recomputed by a verifier are equal and their decoded fields differ, the two preimages are a collision of the family.
+\end{lemma}
+
+\begin{proof}
+(i) By inspection of the lines of Table~\ref{tab:enc}, of \rk{verify\_proof\_at\_epoch} (\rk{lib.rs} L895 to L1059), \rk{verify\_batch\_proof\_at\_epoch} (L1123 to L1326), \rk{verify\_delta\_event\_proof\_core} (L1400 to L1710), \rk{verify\_opening\_at\_epoch} (L1838 to L1885) and \rk{verify\_expansion\_ordered} (\rk{snapshot.rs} L222 to L293). (ii) Every encoding except four has a fixed length and fixed field positions. \texttt{leaf\_in} has length $40 + \ell$ with $\ell$ written explicitly; \texttt{mmr\_r} has length $8 + 48\,\text{popcount}(N)$ with $N$ written first, and the verifier rejects any other peak count (L635 to L637); a \texttt{dpage} preimage starts with a kind byte and a count byte that fix its length; a \texttt{rec} preimage is the entry itself. (iii) \rk{compute\_leaf\_hash} branches on $\ell \le 88$ (L545); the non-membership terminals branch on the length field read from the proof (L947, L1270), never on a prover-supplied format flag. The consequence follows from (i) and (ii): equal outputs from different tags, or from different preimages under one tag, are a collision by definition.
+\end{proof}
+
+\paragraph{Honest state and hypotheses.} An honest state $\sigma$ is one produced from an initial state (Section~\ref{sec:construction}, Initial state) by the block transition along a selected chain. Write $S_\sigma$ for its base set, $T_\sigma$ for its base trie, $(\text{bbh}_\sigma, \text{bbs}_\sigma)$ for its base block hash and blue score, $D_{p,\sigma}$ and $D_{c,\sigma}$ for its two MMR roots, $A_\sigma$ for its epoch anchor and $\text{Commit}(\sigma)$ for its 32-byte commitment. A \emph{partition trie} of a finite set $S$ of (key, entry) pairs with distinct keys is a binary tree with one leaf per element of $S$, whose internal nodes $v$ carry $d(v) \in [0, 287]$ such that the keys under the left (right) child of $v$ are exactly the keys under $v$ whose bit $d(v)$ is 0 (1), and both children are non-empty. Its node triples are $(\text{leaf}(k, e), 1, |e|)$ at a leaf, the \texttt{KUTXO/node} hash with summed counts and byte totals at an internal node, and $(T_{\text{EMPTY}}, 0, 0)$ for the empty set. The canonical trie $\text{PMT}(S)$ of Spec Section 5 is a partition trie. The theorems use these hypotheses, where $s$ is the blue score the verifier is given (\rk{parent\_blue\_score}):
+\begin{description}
+  \item[(H1) Commitment.] The 32-byte value $C$ given to the verifier equals $\text{Commit}(\sigma)$ for an honest state $\sigma$.
+  \item[(H2) Trie.] $T_\sigma$ is a partition trie of $S_\sigma$ whose counts and byte totals are the true subtree sizes and entry-byte sums.
+  \item[(H3) Epoch.] $\sigma$'s epoch number equals $\lfloor s / E \rfloor$.
+\end{description}
+(H1) is a consensus fact, not a cryptographic one; Appendix~\ref{sec:softfork} discusses when it holds for a carried root. (H2) holds for tries built by \rk{build\_from\_sorted\_leaves} and \rk{batch\_fold} (\rk{crates/kaspa-epmt/src/tree.rs} L225 to L389) by construction; canonicity, which these functions also aim for, is needed for agreement between nodes but not for soundness. (H3) is needed only for completeness: if it fails, the verifier's anchor differs from the honest one in its epoch field, so by Lemma~\ref{lem:open} an accepting proof yields a collision. In particular a light client that tries the candidate blue scores of Section~\ref{sec:lag} accepts a forgery under some candidate only through a collision, and the bound $\varepsilon$ covers all its calls together.
+
+\begin{lemma}[Opening]\label{lem:open}
+Assume (H1). Suppose a verifier computes $\text{id}' = H[\texttt{KUTXO/base}](h' \parallel c' \parallel b')$, $A' = H[\texttt{KUTXO/epoch}](\lfloor s/E \rfloor \parallel \text{bbh}' \parallel \text{bbs}' \parallel \text{id}' \parallel D_p')$ and $C' = H_{32}[\texttt{KUTXO/hdr}](A' \parallel D_c')$, and $C' = C$. Then either $B$ outputs a collision without further evaluations, or $(A', D_c') = (A_\sigma, D_{c,\sigma})$, $(\lfloor s/E \rfloor, \text{bbh}', \text{bbs}', D_p') = (\text{epoch}_\sigma, \text{bbh}_\sigma, \text{bbs}_\sigma, D_{p,\sigma})$ and $(h', c', b')$ is the root triple of $T_\sigma$. If the verifier is given $A'$ instead of computing it (a \rk{DeltaCurr} event proof), the first conclusion alone holds; if it is given $\text{id}'$ instead of $(h', c', b')$ (a \rk{DeltaPrev} event proof, \rk{lib.rs} L1422 to L1426), all conclusions except the last hold.
+\end{lemma}
+
+\begin{proof}
+This is the first paragraph of the proof of Proposition~\ref{prop:binding}, made explicit: the honest and recomputed preimages of \texttt{KUTXO/hdr}, \texttt{KUTXO/epoch} and \texttt{KUTXO/base} have fixed lengths (Table~\ref{tab:enc}), so by Lemma~\ref{lem:enc} at each level either the two preimages differ, which is a collision, or all their fields are equal.
+\end{proof}
+
+\begin{lemma}[Path extraction]\label{lem:path}
+Let $\rho$ be the root triple of a partition trie $T$. Let $\tau_0$ be a triple with count at least 1 and, for $i = 1, \dots, m$, let $d_i \in [0, 287]$, $s_i \in \{0, 1\}$ and $\sigma_i$ a triple with count at least 1; let $\tau_i$ be the \texttt{KUTXO/node} triple with split $d_i$, $\tau_{i-1}$ on side $s_i$ and $\sigma_i$ on the other side. If $\tau_m = \rho$, then either $B$ outputs a collision from the $m$ recomputed node preimages and the honest ones, or $T$ has a root-to-node path $v_m, \dots, v_0$ with $v_{i-1}$ the side-$s_i$ child of $v_i$, $d(v_i) = d_i$, $\text{triple}(v_i) = \tau_i$ and the other child of $v_i$ of triple $\sigma_i$.
+\end{lemma}
+
+\begin{proof}
+Downward induction from $v_m$, the root, with $\text{triple}(v_m) = \tau_m$. For $i \ge 1$ the count of $\tau_i$ is at least 2, so $v_i$ is internal and its hash is the \texttt{KUTXO/node} hash of a 122-byte honest preimage. Equal hashes give, by Lemma~\ref{lem:enc}, a collision or equal preimages; equal preimages give $d(v_i) = d_i$ and equal child triples, side by side, so $\text{triple}(v_{i-1}) = \tau_{i-1}$.
+\end{proof}
+
+\begin{lemma}[Leaf extraction]\label{lem:leaf}
+Let $v$ be a node of a partition trie of $S$ with $\text{triple}(v) = (\lambda, 1, \ell)$, where $\lambda$ is the verifier's leaf hash of a key $k$, the length $\ell$ and a field $x$ ($x$ an $\ell$-byte entry if $\ell \le 88$, a 48-byte digest otherwise). Then $v$ is a leaf $(k^*, e^*) \in S$, and either $B$ outputs a collision or $k = k^*$, $|e^*| = \ell$ and $x = e^*$ (if $\ell \le 88$) or $x = H[\texttt{KUTXO/rec}](e^*)$ (if $\ell > 88$). If moreover the verifier computed $x = H[\texttt{KUTXO/rec}](e)$ from an entry $e$, then $e = e^*$ or $B$ outputs a collision.
+\end{lemma}
+
+\begin{proof}
+A subtree of count 1 in a partition trie is a leaf, since internal nodes have two non-empty children. The honest leaf hash uses the tag that $|e^*| = \ell$ selects, and so does the verifier (Lemma~\ref{lem:enc}(iii)); the rest is Lemma~\ref{lem:enc}(ii) applied to \texttt{leaf\_in}, \texttt{leaf\_h} and \texttt{rec}.
+\end{proof}
+
+\begin{lemma}[Routing]\label{lem:route}
+Let $v_m, \dots, v_0$ be a root-to-node path in a partition trie of $S$, with $v_{i-1}$ the side-$s_i$ child of $v_i$, and let $K$ be a key with bit $d(v_i)$ of $K$ equal to $s_i$ for every $i \ge 1$. If $K$ is a key of $S$, then $K$ is a key under $v_0$.
+\end{lemma}
+
+\begin{proof}
+$K$ is under $v_m$. If $K$ is under $v_i$, the partition property puts it under the child on side $s_i$, which is $v_{i-1}$.
+\end{proof}
+
+\begin{theorem}[Base-proof soundness, Goal~\ref{goal:base}]\label{thm:base}
+Assume (H1) and (H2). Suppose \rk{verify\_proof} accepts a proof for key $K$, or \rk{verify\_batch\_proof} accepts a proof for keys $K_1 < \dots < K_t$, against $(C, s, E)$, returning a base block $(\text{bbh}', \text{bbs}')$ and outcomes. If $(\text{bbh}', \text{bbs}') \ne (\text{bbh}_\sigma, \text{bbs}_\sigma)$, or some outcome is \rk{Member}$(e)$ for a key $K$ with $(K, e) \notin S_\sigma$, or some outcome is \rk{Absent} for a key $K$ of $S_\sigma$, then $B$ outputs a collision of the family. $B$ makes no evaluations beyond the verifier's (at most 288 node hashes, two leaf-level hashes and three commitment-level hashes for a single proof; one per parsed node plus three for a batch proof) and the honest trie's along the extracted nodes. In the random-oracle model the probability of such an acceptance is at most $\varepsilon(q_{256}, q_{384})$.
+\end{theorem}
+
+\begin{proof}
+\emph{Single proof.} The verifier recomputes a triple $(h, c, b)$ from the terminal and the steps, checks it against the preamble totals (\rk{lib.rs} L1033 to L1037) and recomputes $C'$ from it as in Lemma~\ref{lem:open} (L1039 to L1052). Lemma~\ref{lem:open} gives a collision, or the honest base block and $(h, c, b) = \text{triple}(\text{root}(T_\sigma))$. For terminal \texttt{0x00} the verifier requires zero steps and zero totals (L973 to L975), so the honest root triple has count 0, $S_\sigma = \emptyset$ and \rk{Absent} is correct. For terminals \texttt{0x01} and \texttt{0x02}, $\tau_0 = (\lambda, 1, \ell)$ and each step places the running triple on side $s_i$, the bit $d_i$ of the queried key $K$, opposite a sibling of count at least 1 (L989, L1011 to L1015); Lemma~\ref{lem:path} gives a collision or a path $v_m, \dots, v_0$ in $T_\sigma$ with $\text{triple}(v_0) = \tau_0$, and Lemma~\ref{lem:leaf} at $v_0$ gives a collision or a leaf $(k^*, e^*) \in S_\sigma$. For \texttt{0x01} the verifier hashes the queried key with the supplied entry (L932), so $k^* = K$ and $e^* = e$, and $(K, e) \in S_\sigma$. For \texttt{0x02}, $k^* = k' \ne K$ (L941 to L945). If $K$ were a key of $S_\sigma$, Lemma~\ref{lem:route} with $s_i$ the bits of $K$ would put $K$ under $v_0$, whose only key is $k' \ne K$; so $K \notin S_\sigma$.
+
+\emph{Batch proof.} The verifier parses a pre-order partial trie and recomputes every node triple bottom-up (L1172 to L1289), then the root as above (L1300 to L1319). Applying the argument of Lemma~\ref{lem:path} from the root downward to every parsed internal node (each recomputed from a 122-byte preimage, L1226 to L1234) gives a collision or an embedding of the parsed trie into $T_\sigma$ that preserves splits and maps every parsed node to an honest node of equal triple. The verifier routes each queried key by its bit at every parsed internal node (L1190 to L1196); a pruned stub (\texttt{0x03}) is read only for an empty subset (L1198, L1207) and \rk{parse\_node} rejects tag \texttt{0x03} (L1287), so every queried key reaches exactly one terminal. A \texttt{0x01} terminal hashes the key \rk{subset[match\_idx]} with the supplied entry (L1246 to L1248), so by Lemma~\ref{lem:leaf} that key is a member with that entry. Every other key at that terminal, and every key at a \texttt{0x02} terminal, differs from the terminal's leaf key (keys are strictly sorted and unique, L1072 to L1084; the \texttt{0x02} key differs from all routed keys, L1255 to L1261) and keeps the default outcome \rk{Absent} (L1147); by Lemma~\ref{lem:route} it would lie under that leaf if it were a key of $S_\sigma$, so it is not.
+\end{proof}
+
+\begin{remark}
+Several verifier checks are not needed for soundness: strictly monotone split depths (L984, L1183), agreement of the non-member key with the queried key at every split (L992 to L998) and the ancestor constraints on batch absence witnesses (L1262 to L1268). Along an honest path they hold automatically, because the leaf at the end of a key's route has the route's bits at the route's split depths; so they reject only proofs that would otherwise yield a collision. They bound the parsing work and keep the format canonical.
+\end{remark}
+
+\begin{theorem}[Event-proof soundness, inclusion only, Goal~\ref{goal:delta}]\label{thm:delta}
+Assume (H1). Let the slot \rk{DeltaCurr} (respectively \rk{DeltaPrev}) of $\sigma$ hold the MMR with leaves $(i, \text{bh}_i, \text{bs}_i, \text{diff\_root}_i)$, $0 \le i < N$, where $\text{diff\_root}_i$ is computed from the sorted removal keys $R_i$ and addition records $A_i$ of that block's UTXO diff (\rk{crates/kaspa-epmt/src/state.rs} L438 to L676). If \rk{verify\_delta\_event\_proof} accepts a proof for key $K$ against $(C, s, E)$ and returns this slot, a block $(\text{bh}, \text{bs})$ and outcome \rk{Removed} (respectively \rk{Added}$(e)$), then either $B$ outputs a collision, with no evaluations beyond the verifier's and at most $\lceil \log_2 N \rceil + \lceil \log_2 P \rceil + 4$ honest ones on the extracted path ($P$ the page count), or there is an $i < N$ with $(\text{bh}_i, \text{bs}_i) = (\text{bh}, \text{bs})$ and $K \in R_i$ (respectively a record $(K, |e|, \text{leaf}(K, e))$ in $A_i$). The probability of acceptance otherwise is at most $\varepsilon(q_{256}, q_{384})$ in the random-oracle model.
+\end{theorem}
+
+\begin{proof}
+\emph{Slot.} For \rk{DeltaCurr} the verifier computes $H_{32}[\texttt{KUTXO/hdr}](A' \parallel R)$ with $R$ its recomputed MMR root (\rk{lib.rs} L1685 to L1686); for \rk{DeltaPrev} it puts $R$ in the $D_p$ field of a recomputed anchor (L1687 to L1695). Lemma~\ref{lem:open} gives a collision or $R = D_{c,\sigma}$ (respectively $R = D_{p,\sigma}$). \emph{MMR.} If the honest MMR is empty its root is $D_{\text{EMPTY}} = H[\texttt{KUTXO/dempty}](\,)$, while the verifier's $R$ is a \texttt{KUTXO/mmr\_r} hash (the verifier requires $\text{leaf\_index} < \text{leaf\_count}$, L647), so equality is a collision. Otherwise Lemma~\ref{lem:enc} gives a collision or equal leaf counts and equal peak lists. The peak that \rk{mmr\_peak\_location} selects (L646 to L670) is then the honest peak, the root of a perfect tree whose shape is fixed by $N$; descending along the bits of the local index, each \texttt{KUTXO/mmr\_n} preimage (97 bytes, L1668 to L1677) equals the honest one or is a collision, and at height 0 the leaf preimage $(\text{leaf\_index}, \text{bh}, \text{bs}, \text{diff\_root})$ equals $(i, \text{bh}_i, \text{bs}_i, \text{diff\_root}_i)$ with $i = \text{leaf\_index}$, which the honest append also writes (\rk{crates/kaspa-epmt/src/mmr.rs} L122 to L123). \emph{Diff tree.} The 56-byte \texttt{KUTXO/droot} preimage fixes $(n_{\text{rem}}, n_{\text{add}}, \text{page\_root})$, hence the page count $P$ and the shape of the page tree, which depends on $P$ alone; descending along the opened slot (L1643 to L1661), promoted nodes are unhashed in both trees and every \texttt{KUTXO/dnode} preimage equals the honest one or is a collision, so the opened page bytes equal the honest page at that slot or $B$ has a \texttt{KUTXO/dpage} collision. \emph{Page.} Honest pages list removal pages before addition pages, so the honest page at slot $j < \lceil n_{\text{rem}}/16 \rceil$ is the removal page of $R_i$ starting at position $16j$, and the verifier opens slot $\text{page\_index}$ for a removal and $\lceil n_{\text{rem}}/16 \rceil + \text{page\_index}$ for an addition (L1566, L1614). The key at \rk{event\_in\_page} is $K$ (L1560 to L1564, L1600 to L1605), so $K \in R_i$, or $A_i$ contains a record $(K, \ell, \lambda)$; for an addition the verifier checks $\text{leaf}(K, e) = \lambda$ with $|e| = \ell$ (L1630 to L1638), and since the honest $\lambda$ is $\text{leaf}(K, e^*)$ of the honest entry, Lemma~\ref{lem:leaf}'s argument gives $e = e^*$ or a collision.
+\end{proof}
+
+By the transition rule (\rk{crates/kaspa-epmt/src/state.rs} L1023 to L1039 and L1089 to L1130), the leaves of \rk{DeltaCurr} are the non-empty chain blocks after the current epoch's opening block, and those of \rk{DeltaPrev} are the non-empty chain blocks of $(O_k, O_{k+1}]$, each with its netted diff. Theorem~\ref{thm:delta} therefore says that $K$ was removed, or added with entry $e$, by the netted diff of the chain block with hash $\text{bh}$, in that slot. It says nothing about later blocks: an honest state can carry an addition proof for $K$ in one block and a removal of $K$ in a later one.
+
+\begin{lemma}[Pruning points are opening blocks]\label{lem:pp}
+Let $E$ divide the finality depth $F$ used by \rk{is\_pruning\_sample}, and let the E-PMT transition run along Kaspa's selected chain. Then every pruning sample, and hence every pruning point other than genesis, is an epoch opening block.
+\end{lemma}
+
+\begin{proof}
+A chain block $P$ is a pruning sample if and only if $\lfloor \text{bs}(P)/F \rfloor$ exceeds the same quantity for its selected parent (\rk{consensus/src/processes/pruning.rs} L165 to L167, \rk{finality\_score} L205 to L207; \cite{rustykaspa}). Then some multiple $jF$ satisfies $\text{bs}(\text{sp}(P)) < jF \le \text{bs}(P)$, and since $E \mid F$, $jF$ is a multiple of $E$, so $\lfloor \text{bs}(P)/E \rfloor > \lfloor \text{bs}(\text{sp}(P))/E \rfloor$ and $P$ opens an epoch.
+\end{proof}
+
+\begin{theorem}[Snapshot recovery, Goal~\ref{goal:sync}]\label{thm:sync}
+Assume (H1) and (H2), and run \rk{snapshot\_sync\_bounded} against $(C, s, E)$ with expected base block $P$.
+\begin{enumerate}
+  \item[(a)] \emph{Soundness.} If it returns a set $\hat S$ and base block $(\text{bbh}', \text{bbs}')$, then either $B$ outputs a collision, with evaluations linear in $|S_\sigma|$ plus the number of edges received, or $\text{bbh}' = \text{bbh}_\sigma = P$, $\text{bbs}' = \text{bbs}_\sigma$ and $\hat S = S_\sigma$.
+  \item[(b)] \emph{Streaming soundness.} Every chunk handed to the chunk callback, including chunks delivered before a later failure, is a subset of $S_\sigma$, unless $B$ outputs a collision.
+  \item[(c)] \emph{Liveness, conditional.} Suppose at least one peer answers every request as the reference honest peer does (\rk{snapshot.rs} L98 to L174) and every call to every peer returns. If the requested expansion depth is at most 12, the honest run stays within the frontier cap, the request budget and the coin cap, and no collision occurs among honest node hashes, then the run returns $S_\sigma$ after at most one failed request per faulty peer.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+(a), (b). The 196-byte opening (\rk{lib.rs} L1838 to L1885) recomputes $C'$ exactly as in Lemma~\ref{lem:open}, which gives a collision or the honest base block and root triple; the opening's base block must equal $P$ (L1863 to L1867). Invariant: every frontier entry $(h, c, b, \cdot)$ is the triple of a node of $T_\sigma$, and the subtrees of the frontier entries together with the records already delivered partition $S_\sigma$. It holds initially. \emph{Expansion} of an entry of count $c > 1$ (\rk{snapshot.rs} L222 to L293): the entry's node is internal, so each edge whose parent is that entry, or a child revealed earlier in the batch, has a 122-byte preimage that equals the honest node's or is a collision (Lemma~\ref{lem:path}, one step per edge); the revealed children therefore carry honest triples, and the unexpanded ones, which the code returns in left-to-right order (L276 to L291), are a cut of the expanded subtree and partition it. \emph{Records} for an entry $(h, c, b)$ (L414 to L458): the client rebuilds the canonical trie of the $c$ records and requires root hash $h$ (L445 to L449), with matching count and byte total. Applying the induction of Proposition~\ref{prop:binding} to this trie and to the honest subtree, which is a partition trie by (H2) and suffices for that induction, gives a collision or equality of the two sets. The chunk is delivered only after these checks (L465), which proves (b), and the invariant is kept. When the frontier is empty the delivered records are $S_\sigma$, which proves (a). The other checks (split depths, non-zero counts, duplicate hashes, ascending keys across chunks, duplicate keys) bound resources and reject malformed input early; they are not used.
+
+(c). A failed request removes the peer that served it (L409 to L411, L470 to L472), so at most one request fails per faulty peer. An honest response passes every check: the honest peer's expansion is breadth-first to the requested depth and returns at most $2^{\text{levels}} - 1$ edges (L117 to L143), within the client's limit $2^{\min(\text{levels}, 12)} - 1$ (L351) when the depth is at most 12, and two distinct honest subtrees have equal hashes only through a collision. Each successful request either delivers the records of a frontier entry or replaces it by entries of strictly smaller count, so the run terminates.
+\end{proof}
+
+\paragraph{What a syncing node can be sure of, and when.} Theorem~\ref{thm:sync} is cryptographic: given (H1), the returned set is the base set of the state that $C$ commits to, whose base block is $P$. Two further facts are needed for that set to be the UTXO set at the pruning point. First, by Lemma~\ref{lem:pp} the pruning point is an opening block $O_k$, and by the transition rule $S(O_k)$ is the base set exactly of the states after the chain blocks from $O_{k+1}$ up to, but excluding, $O_{k+2}$, whose commitments their selected children carry (Section~\ref{sec:lag}); the client's base-block check (\rk{lib.rs} L1863 to L1867) rejects any other. These blocks lie about $E$ blue-score units, about 100 seconds at 10~BPS (computed), above a pruning point that is at least the pruning depth below the tip, so a node that syncs headers to the tip holds them. Second, (H1) must hold for the value used: under shadow mode $C$ is only the operator's root; under the coinbase soft fork it holds for a carrying block on the selected chain of enforcing nodes, under the conditions of Appendix~\ref{sec:softfork}; under header replacement it holds as the MuHash3072 commitment holds today, for a block validated as a chain block. The specification (Section 9.6) states which carried value and which blue score to use; it does not yet state (H1) as an assumption of snapshot sync.
+
+\begin{theorem}[Grinding, Goal~\ref{goal:grind}]\label{thm:grind}
+\begin{enumerate}
+  \item[(a)] \emph{Critical path.} For a chain block with $r$ removals, $a$ additions of entry lengths $\ell_1, \dots, \ell_a$, appended at MMR index $i$, the number of BLAKE2b compressions of the block transition outside the fold is exactly
+  \[
+  \begin{aligned}
+  &\sum_{j=1}^{a} \kappa(\ell_j) + \sum_{\text{removal pages}} \Big\lceil \frac{2 + 37 c_t}{128} \Big\rceil + \sum_{\text{addition pages}} \Big\lceil \frac{2 + 89 c_t}{128} \Big\rceil \\
+  &\qquad + (P - 1) + 2 + t(i) + \Big\lceil \frac{8 + 48\,\text{popcount}(i+1)}{128} \Big\rceil + 1 + 2\omega
+  \end{aligned}
+  \]
+  if $r + a > 0$, and $1 + 2\omega$ otherwise, where $\kappa(\ell) = 1$ for $\ell \le 88$ and $\lceil \ell/128 \rceil + 1$ otherwise, $c_t$ is the size of page $t$, $P$ the number of pages, $t(i)$ the number of trailing one bits of $i$, and $\omega = 1$ at an opening block and 0 otherwise. The count depends on the numbers and lengths of the changes and on $i$, not on any key bit.
+  \item[(b)] \emph{Fold.} A fold of $u$ netted operations by \rk{batch\_fold} computes no leaf hash and at most $\min(288\,u, |S'| - 1)$ \texttt{KUTXO/node} hashes, where $S'$ is the new base set.
+  \item[(c)] \emph{Netting.} A key added and then removed within the delta being folded produces no fold operation, and each key produces at most one.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+(a) A BLAKE2b evaluation on $m$ bytes costs $\max(1, \lceil m/128 \rceil)$ compressions. The terms are, in order: leaf hashes (Table~\ref{tab:enc}), page hashes, $P - 1$ \texttt{KUTXO/dnode} hashes (a binary tree with $P$ leaves has $P - 1$ internal nodes; promotion hashes nothing), one \texttt{KUTXO/droot} and one \texttt{KUTXO/mmr\_l} hash, $t(i)$ merges and one root in the MMR append (\rk{mmr.rs} L122 to L139), the 96-byte commitment hash, and the 144-byte anchor at an opening block (\rk{state.rs} L1093 to L1103). Every preimage length is a function of $r$, $a$, the $\ell_j$ and $i$. For $r = a = 500$ and inline entries the formula gives the 1,101.34 compressions of Appendix~\ref{sec:eval} with the MMR append averaged as in Section~\ref{sec:construction} (computed). Keys enter only through sorting and the overlap and duplicate checks (\rk{state.rs} L458 to L489), whose comparisons each read at most 36 bytes.
+(b) By inspection of \rk{tree.rs} L285 to L389, not a machine-checked proof: each recursive call handles a subtree whose key range contains at least one operation key, returns an unchanged subtree without hashing (L384 to L385), and otherwise creates one new node; new leaves reuse the critical-path leaf hash (L301, L326). Each operation reaches at most one node per depth, and depth is at most 288 because split depths strictly increase along a path and lie in $[0, 287]$; each new node is a distinct internal node of the new trie.
+(c) \rk{net\_delta\_log} (\rk{state.rs} L303 to L409; a spilled log is first partitioned by the first key byte, keeping each key's events in order, and then netted by the same function, L142 to L302) sorts the delta's events stably by key, cancels an addition followed by a removal (L313 to L316) and emits at most one operation per key (L322 to L326).
+\end{proof}
+
+\begin{remark}[What the grinding bound gives]
+Theorem~\ref{thm:grind} gives the following: grinding cannot raise the critical-path hash count at all (a); it can raise the fold's hash count per netted operation from about the expected depth of a uniformly random key, roughly $\log_2 |S|$, to at most 288, a factor of at most $288 / \log_2 |S|$, about 10.7 at $|S| = 2^{27}$ (computed), whatever $E$ is (b); and an adversary who touches the same deep path in many blocks of one delta pays its depth once per fold rather than once per touch (b, c), a saving at most the number of chain blocks in the delta, which is at most $E$ because each chain block raises the blue score by at least 1. For ground keys touched once each, batching saves nothing. With no mutation cap, $u$ is bounded only by Kaspa's block limits (Section~\ref{sec:construction}), so the binding term of (b) is $|S'| - 1$: a fold can cost up to a full rebuild of the trie's internal nodes. That raising one key's depth by $t$ levels beyond the depth at which honest keys separate costs the adversary on the order of $2^t$ times the work of grinding a transaction id to the honest separation depth is reasoned from treating transaction ids as random, not proven.
+\end{remark}
+
+\paragraph{Concrete values.} With $q = 2^{64}$ evaluations in all, $\varepsilon < 2^{-128}$; with $q = 2^{100}$, $\varepsilon < 2^{-56}$ (computed). These are generic random-oracle bounds for the output lengths used, as in Section~\ref{sec:bounds}, not a BLAKE2b-specific analysis.
+
+\paragraph{What these proofs do not cover.} (H1), which is a property of deployment (Appendix~\ref{sec:softfork}); completeness, that honest proofs are accepted, which rests on the test vectors and not on a proof; agreement between implementations, which needs canonical tries and identical encodings; that no error path can leave a transition half applied on a valid chain (the netting, duplicate-key and fold errors of \rk{state.rs} L318 and L471 to L489, the storage errors of the spilled-log fold in L142 to L302, and of \rk{tree.rs} L299, L314 and L320 are not shown unreachable); resource bounds beyond the counts in Theorem~\ref{thm:grind}; and side channels.
+
+\section{Deployment Paths in Detail}\label{app:deploy}
+\paragraph{Carrier.} The 32-byte output is the same however E-PMT is deployed; only where it is carried, and who checks it, differ. Where this paper writes \rk{utxo\_commitment} or commitment, read the carrier in use. On paths 2 and 3 a chain block carries the commitment of its selected parent's state (Section~\ref{sec:lag}). Today a node checks a chain block's \rk{utxo\_commitment} against MuHash3072 in \rk{verify\_expected\_utxo\_state}, and a block that fails is disqualified from the selected chain (\rk{consensus/src/pipeline/virtual\_processor/processor.rs}, L456 to L461). Three paths follow, in increasing order of strength and of the agreement they need.
+
+\paragraph{1. Shadow mode: no protocol change.} Computing E-PMT needs no protocol change and nobody's agreement. It runs as a sidecar beside an unmodified \rk{kaspad}, fed by a bridge (\rk{python/kaspad\_bridge.py}) that reconstructs each chain block's UTXO diff over RPC, or inside \rk{kaspad} through a patch for \rk{rusty-kaspa} at commit \rk{68cf8a5} that adds an opt-in hook to the virtual processor and computes E-PMT beside MuHash3072 without changing the header. The sidecar and bridge have run against a Testnet-10 node in short runs (Appendix~\ref{sec:live}). The patch applies to a clean checkout and builds \rk{kaspad}, and the consensus crate's tests and an in-process smoke test on mainnet parameters pass with it (measured). Neither changes what Kaspa accepts. Proofs are anchored only to the operator's own root, not to any block, so they carry no consensus weight: a full node can recompute and check them, and a light client must trust its source or compare several independent ones. Miners could also publish the root in the miner-chosen extra data of the coinbase payload, which nodes do not check today (\rk{consensus/src/pipeline/virtual\_processor/utxo\_validation.rs}, \rk{verify\_coinbase\_transaction}). A root carried that way shows only that a miner published it; since a correct root can be copied, the share of blocks carrying one shows how many miners have it, not that they compute it or would enforce it.
+
+\paragraph{2. Coinbase commitment: a soft fork.} MuHash3072 and the header stay as they are. Each chain block's coinbase payload carries, in its extra data, a tagged E-PMT root of its selected parent's state, one chain block behind its \rk{utxo\_commitment}. Mainnet allows a 204-byte payload with miner scripts of up to 150 bytes (\rk{consensus/core/src/config/params.rs}, L613 to L614), so at least 35 bytes of extra data remain (computed). Stock \rk{kaspad} starts the extra data with its version string and a slash (\rk{rpc/service/src/service.rs}, L414), 6 bytes at this commit, which leaves 29 bytes with the longest script, fewer than the 33 that a one-byte tag and a 32-byte root need; with standard address scripts 144 bytes remain (computed). The root therefore has to sit at a position that does not depend on the version string, for example the last 33 bytes of the payload, placed by the node rather than the pool. Nodes that have not upgraded accept such blocks, because they check extra data only for size. Upgraded nodes would add the check beside the MuHash3072 check, against the commitment they computed for the selected parent. A failed check does not reject a block: as with a wrong \rk{utxo\_commitment} today, it makes the block ineligible as a selected parent (\rk{consensus/core/src/blockstatus.rs}, L18), and every later block whose selected parent is disqualified is disqualified too. The block stays in the DAG. An upgraded node merges it only while it is lighter than its own sink; if it is blue its miner is paid, and if it is red its reward goes to the merging block (Appendix~\ref{sec:softfork}). The selected chain of upgraded nodes therefore holds only compliant blocks whatever the enforcing hashrate share; that share decides whether upgraded and other nodes agree on the selected chain, and how fast they agree again after they part. While they disagree they can differ on the virtual UTXO state and on which of two conflicting transactions is accepted (reasoned from the code, not tested). A light client would verify the root through the coinbase transaction of a block it knows to be on the upgraded selected chain, by its Merkle path to the header's \rk{hash\_merkle\_root} (\rk{consensus/core/src/merkle.rs}), and verify proofs against it with the selected parent's blue score or the two candidates of Section~\ref{sec:lag}; it can check that a root is present and bound to the header, not that it is correct. A node syncing from a pruning point after activation would check the imported set against both MuHash3072 and E-PMT, so that the set stays bound by BLAKE2b even if discrete logarithms fall, provided the rule was enforced when the carrying block was mined. A miner's node needs, for each template, the root of the template's selected parent, which it computed when it processed that block, so the root costs no extra hashing; but a late fold stops compliant templates whose selected parent opens an epoch. The tag, extra-data layout and activation signal are not defined. Appendix~\ref{sec:softfork} analyses the rule.
+
+\paragraph{3. Header replacement: a hard fork.} E-PMT's 32-byte output fits the existing \rk{utxo\_commitment} field, so the header layout is unchanged, but the meaning of the field and the rule that validates it change: it would commit to the selected parent's state, where MuHash3072 commits to the block's own, so the replacement is not like-for-like. Nodes that do not upgrade would disqualify every block carrying an E-PMT commitment from their selected chain and could not follow the upgraded chain, so this path is a consensus hard fork. It removes the MuHash3072 computation that the soft fork keeps. The pruning-point import check would also have to move to a value carried one epoch after the pruning point (Section~\ref{sec:sync}). At an activation block $A$, $A$ would still carry MuHash3072, and the blocks whose selected parent is $A$ would carry $C(S(A))$.
+
+\paragraph{Order.} The paths build on each other in the order of Section~\ref{sec:deploy}. Paths 2 and 3 need the open questions of Section~\ref{sec:limits} settled first, an activation block and an initial UTXO set among them.
+
+\subsection{Analysis of the coinbase soft fork}\label{sec:softfork}
+
+\paragraph{Method.} Each step carries one label. \emph{Cited}: read from \rk{rusty-kaspa} at commit \rk{68cf8a5} (paths relative to that tree) or from the E-PMT v0.9.9 tree. \emph{Reasoned}: an argument from cited facts, not tested. \emph{Computed}: arithmetic on cited constants. \emph{Simulated}: output of the model script \rk{paper/sim\_softfork.py}, valid only inside the idealised model it states.
+
+\paragraph{Parameters (cited).} At 10 BPS, $\lambda = 10$ blocks per second; $k = 124$ (\rk{consensus/core/src/config/bps.rs} L41 to L43), the value of \rk{calculate\_ghostdag\_k} for an expected anticone of $2 \lambda D_{\max}$ blocks and tail $\delta$ (L152), where $D_{\max}$ = \rk{NETWORK\_DELAY\_BOUND} = 5 seconds and $\delta = 0.01$ (\rk{consensus/core/src/config/constants.rs} L13, L16); merge depth $36{,}000$ blocks and finality depth $432{,}000$ blocks (\rk{bps.rs} L91 to L97, \rk{constants.rs} L70, L81), about 1 hour and 12 hours (computed). E-PMT: $E = 1{,}000$ blue-score units, about $T_E = 100$ seconds (\rk{crates/kaspa-epmt/src/lib.rs} L76); undo journal of 8 epochs (\rk{crates/kaspa-epmt/src/hybrid.rs} L34).
+
+\paragraph{1. What a block can carry.} A rule that put in a chain block's coinbase payload the root of the block's own state could not be met: that state's MMR leaf for the block contains the block's own hash (\rk{crates/kaspa-epmt/src/state.rs} L1023 to L1029, \rk{mmr.rs} L122 to L123) (cited), every chain block's diff contains its selected parent's coinbase outputs (\rk{consensus/src/pipeline/virtual\_processor/utxo\_validation.rs} L113 to L116) (cited), and the block hash covers the payload through \rk{hash\_merkle\_root} (\rk{consensus/core/src/hashing/header.rs} L18, \rk{consensus/core/src/merkle.rs} L6 to L8, \rk{consensus/core/src/hashing/tx.rs} L66 to L67) (cited). A miner would need a fixed point of the block hash, which we take to be infeasible (reasoned). MuHash3072 has no such loop because its state does not contain the block's hash. The specification therefore uses the one-block lag of Section~\ref{sec:lag}: a block carries the root of its selected parent's state, the verifier takes the epoch from the parent's blue score, and every deadline below moves one chain block later. Blocks with the same selected parent carry the same root, which a miner can copy, so a block that carries a correct root shows that someone computed it, not that its miner enforces the rule (reasoned).
+
+\paragraph{2. How nodes treat a block with a missing or wrong root.} Non-upgraded nodes check the coinbase payload's layout, lengths and script, not the content of its extra data (\rk{utxo\_validation.rs} L277 to L292; \rk{consensus/src/processes/coinbase.rs} L185 to L219), so they accept the block (cited). Upgraded nodes would check the root beside \rk{verify\_expected\_utxo\_state} (\rk{utxo\_validation.rs} L188, L197). When that check fails for a block on a candidate chain, the block is marked \rk{StatusDisqualifiedFromChain} (\rk{consensus/src/pipeline/virtual\_processor/processor.rs} L459 to L461), every later block on that chain whose selected parent is disqualified is marked too, whatever its own root (L424 to L432), and a block already marked is skipped (L395) (cited). The status means only that the block cannot be a selected parent (\rk{consensus/core/src/blockstatus.rs} L18); the block stays in the DAG. Sink search (\rk{processor.rs} L982 to L1040) pops tips in blue-work order, discards a disqualified candidate and pushes its parents, and returns as merge candidates only the blocks left in the heap, whose blue work is at most the sink's (L1016 to L1020); \rk{pick\_virtual\_parents} (L1047) checks no status (cited). Hence (reasoned):
+\begin{itemize}
+  \item An upgraded miner never merges a disqualified block heavier than its sink, since that block would become its selected parent, but it does merge lighter ones, so a non-compliant block's transactions still reach the upgraded virtual state once a compliant chain block merges it.
+  \item GHOSTDAG colouring and blue work depend only on the DAG, so both kinds of node agree on every block's colour and blue work. They differ only in the sink they choose: the heaviest tip for non-upgraded nodes, and the heaviest tip whose selected chain is compliant for upgraded nodes.
+  \item For any enforcing share $\alpha$, an upgraded node's selected chain consists of compliant blocks only. A merged non-compliant block is paid if it is blue (\rk{coinbase.rs} L107 to L115); if it is red its reward goes to the merging block (L117 to L131) (cited). Non-compliance therefore costs a miner nothing while its blocks stay blue.
+\end{itemize}
+
+\paragraph{3. When the two views agree.} The views differ exactly when the non-upgraded selected chain has a \emph{non-compliant suffix}: chain blocks above the upgraded sink that are disqualified at upgraded nodes. Every non-upgraded block that becomes the heaviest tip opens such a suffix. A suffix ends when a compliant block becomes heavier than its tip; since a compliant block cannot merge suffix blocks heavier than its sink, it overtakes by merging the suffix blocks that have fallen below its sink, one compliant block at a time (reasoned). Two regimes follow (reasoned). In the \emph{merging regime}, every suffix block is in the anticone of fewer than about $k$ blocks of the other side, so each side's blocks are blue to the other and blue work counts all of them; non-upgraded blocks merge compliant tips, and compliant blocks merge the lighter suffix blocks. In the \emph{red regime}, the suffix is long enough that each side colours the other's blocks red, so each side's blue work grows only with its own blocks, at rates $\alpha \lambda$ and $(1 - \alpha) \lambda$.
+
+\emph{Merging regime, zero delay.} Table~\ref{tab:sim} gives the output of the model (simulated). The model: blocks arrive one at a time and every miner sees the whole DAG; every block is blue, so blue work is the size of the past plus one; parent, mergeset, merge-depth and finality limits are ignored; a block is mined under the rule with probability $\alpha$; upgraded miners choose parents by the sink search above, non-upgraded miners reference all tips. A lone non-compliant block ties the first compliant block after it in blue work, since both have the same selected parent; the compliant block wins the tie-break about half the time, and otherwise the second compliant block overtakes (reasoned). The model's mean episode of 1.54 blocks at $\alpha = 0.99$ agrees with that. As $\alpha$ falls, episodes and reorganizations at non-upgraded nodes lengthen. In our runs the suffix stayed below $k$ for $\alpha \ge 0.5$, exceeded $k$ in some episodes at $\alpha = 0.4$, and at $\alpha \le 0.3$ grew past 400 blocks, where we stopped the runs; there the all-blue premise fails and the red regime applies. The model's views also differ after a large share of blocks even at high $\alpha$, because each non-upgraded block on top opens an episode, however short. The maxima in the table grow with the length of the run, so over months of blocks they would be larger (reasoned).
+
+\begin{table}[!htbp]
+\centering
+\small
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+$\alpha$ & Views differ & Mean episode & Mean depth & 99th pct depth & Max depth \\
+\midrule
+0.40 & 0.909 & 16.60 & 11.00 & 73 & 168 \\
+0.50 & 0.793 & 7.62 & 4.82 & 29 & 69 \\
+0.55 & 0.721 & 5.71 & 3.56 & 20 & 48 \\
+0.60 & 0.646 & 4.52 & 2.80 & 15 & 36 \\
+0.67 & 0.533 & 3.43 & 2.13 & 10 & 29 \\
+0.75 & 0.400 & 2.66 & 1.66 & 7 & 16 \\
+0.80 & 0.317 & 2.33 & 1.47 & 5 & 14 \\
+0.90 & 0.154 & 1.83 & 1.18 & 3 & 7 \\
+0.95 & 0.076 & 1.66 & 1.08 & 2 & 5 \\
+0.99 & 0.015 & 1.54 & 1.02 & 2 & 3 \\
+\bottomrule
+\end{tabular}
+\caption{Zero-delay, all-blue model (simulated, three runs of 100,000 blocks per $\alpha$; means over runs, percentile and maximum over runs). ``Views differ'': share of blocks after which the non-upgraded and upgraded sinks differ. ``Episode'': blocks from the first to the last such block. ``Depth'': chain blocks a non-upgraded node reorganizes away when an episode ends, which equals the non-compliant suffix. For $\alpha = 0.3$ and $0.2$ every run reached a suffix of 400 blocks and was stopped.}\label{tab:sim}
+\end{table}
+
+\emph{Merging regime, with delay.} With network delay $D$, a block's anticone already holds about $2 \lambda D$ blocks, and $k$ is the $1 - \delta$ quantile of that count at $D_{\max}$ (cited, \rk{bps.rs} L152). A suffix of $s$ blocks adds up to $s$ to the anticone of compliant blocks built beside it, so the merging regime needs roughly
+\[
+s_{\max} + 2 \lambda D + z \sqrt{2 \lambda D} \le k, \qquad z \approx 2.33 \text{ for } \delta = 0.01
+\]
+(reasoned heuristic, not simulated). The headroom $k - 2 \lambda D - z\sqrt{2\lambda D}$ is about 0.7 blocks at $D = D_{\max}$, 69 at $D = 2$ seconds and 94 at $D = 1$ second (computed). Against the zero-delay maxima of Table~\ref{tab:sim}, that suggests $\alpha \ge 0.5$ at $D = 1$ second and $\alpha \ge 0.55$ at $D = 2$ seconds, and no margin at all near $D_{\max}$, where an episode of more than a few blocks can already turn red (reasoned; the model has no delay, and delay itself lengthens episodes, so these thresholds are optimistic).
+
+\emph{Red regime.} It begins when a suffix outgrows the headroom: through a low $\alpha$, delays near $D_{\max}$, a partition that separates enforcing from other miners for longer than about headroom$/\lambda$, a non-compliant run mined privately and released at once, or a fold stall (part 6) (reasoned). Then (reasoned):
+\begin{itemize}
+  \item $\alpha > 1/2$ is necessary for the views to reconverge. The compliant chain gains on the other side at about $(2 \alpha - 1) \lambda$ blocks per second, so a lead of $L$ blocks closes in about $L / ((2 \alpha - 1) \lambda)$ seconds, ignoring variance; for $L = 100$ and $\alpha = 0.6$, about 50 seconds (computed).
+  \item For $\alpha < 1/2$ the split is permanent with probability tending to one, and at $\alpha = 1/2$ no recovery time is bounded.
+  \item Once the episode is older than the merge depth (about 1 hour), each side's older blocks can no longer be merged by the other (the filter at \rk{processor.rs} L1016 to L1020). Once it is older than the finality depth (about 12 hours), non-upgraded nodes ignore the compliant chain even if it becomes heavier (\rk{processor.rs} L1007, L1025 to L1027), so the split is permanent even for $\alpha > 1/2$.
+\end{itemize}
+
+\paragraph{4. Reorganization depth.} At non-upgraded nodes, the merging regime gives the depths of Table~\ref{tab:sim}; a red episode reorganizes the whole non-compliant run, up to the finality depth (reasoned). Upgraded miners build on the upgraded sink, so without delay the compliant chain is a single chain and the rule adds no reorganization of its own at upgraded nodes. With delay or a partition, they face the same reorganizations among compliant branches as today (reasoned). Kaspa permits these up to the finality depth, 432,000 blocks or 432 epochs, while the undo journal covers 8 epochs, about 8,000 blocks or 13.3 minutes, 54 times shorter (computed). A deeper reorganization fails with \rk{UndoWindowUncovered} (\rk{hybrid.rs} L2549) (cited), and the node cannot check roots until it has rebuilt its E-PMT state (reasoned).
+
+\paragraph{5. Competing branches across an epoch boundary.} At an opening block $O_k$ the node starts the fold of the delta $(O_{k-1}, O_k]$ (\rk{state.rs} L1105 to L1112), and the next opening block waits for that fold (L1078 to L1079) (cited). Branches that fork after $O_k$ share the fold. A branch with a different opening block $O'_k$ needs its own fold, which starts only when the node processes $O'_k$ (reasoned). A node that switches to such a branch late in the epoch, or after the next boundary, runs that fold on the critical path and cannot compute the state after the branch's next opening block until it finishes (reasoned). Folding every competing opening block speculatively removes this at the cost of one extra fold per competing opening block (reasoned).
+
+\paragraph{6. Fold deadline and late folds.} An opening block's post-state needs the fold started one epoch earlier (\rk{state.rs} L1078 to L1087) (cited). With the one-block lag, an enforcing miner cannot build a compliant child of an opening block until its fold completes, and an enforcing validator cannot decide whether such a child is compliant until its own fold completes, so its selected chain stops one block past the boundary until then (reasoned). A miner whose fold is late can idle, losing its expected reward for the stall, or mine under the old rules, producing non-compliant blocks that are still merged and paid if blue; either way its hashrate leaves $\alpha$ for the stall (reasoned). Kaspa merges rather than orphans, so the cost is not an orphan rate but a drop in $\alpha$ and in the compliant chain's liveness (reasoned). The fold workload is the same on every node, so folds tend to be late together (reasoned). If most enforcing hashrate stalls, the compliant chain stops while non-compliant blocks accumulate. A stall longer than headroom$/\lambda$ then starts a red episode at every epoch boundary: about 12.4 seconds with zero delay and 9.4 seconds at $D = 1$ second, and almost none at $D_{\max}$ (computed). The fold must therefore finish within $T_E \approx 100$ seconds, with margin, on every enforcing node. Theorem~\ref{thm:grind}(b) bounds its node hashes by $\min(288 u, |S'| - 1)$; with no mutation cap, $u$ is bounded only by Kaspa's block limits, so the bound is a full rebuild of the trie's internal nodes. Its wall time at mainnet scale is unmeasured; at 10,000,000 coins and 1,000 changes per block it grew about 4.5-fold over 1,000,000 coins with v0.9.9 (Appendix~\ref{sec:glance}, indicative). A node replaying epochs to catch up advances at most one epoch per fold time $F$, that is $T_E / F$ times real time, so a node whose folds take nearly $T_E$ never catches up (reasoned).
+
+\paragraph{7. Cost of the root for every block template.} The node rebuilds its template on each virtual change (\rk{processor.rs} L352) from the virtual state, whose multiset gives the template's \rk{utxo\_commitment} (L1409, L1439) (cited). With the one-block lag, the template's root is that of its selected parent, the sink, which the node computed when it validated the sink, so the template needs no extra hashing (reasoned). Wall time is unmeasured.
+
+\paragraph{8. Activation and payload budget.} Kaspa's forks activate at a fixed DAA score (\rk{ForkActivation}, \rk{consensus/core/src/config/params.rs} L30, L55 to L56; Crescendo at L650) (cited). A DAA score fixes when the rule starts, not who enforces it, so it gives no assurance about $\alpha$, and no readiness signal exists for it; in shadow mode, the share of blocks that carry a correct root measures who has the root, not who enforces it (reasoned). The initial E-PMT state is that of the first chain block at or after the activation score, which differs between branches, and every enforcing node must build the full trie of that state before it can check the first root, so the rule needs a defined initial state and a deadline for this build (reasoned). Payload: mainnet allows 204 bytes with scripts of up to 150 bytes (\rk{params.rs} L613 to L614), and the fixed fields take 19 bytes (\rk{coinbase.rs} L13 to L19), so extra data has at least 35 bytes (computed). Stock \rk{kaspad} prefixes it with its version string and a slash (\rk{rpc/service/src/service.rs} L414; \rk{core/src/kaspad\_env.rs} L1 to L3), \rk{2.1.0/} at this commit, 6 bytes (cited), leaving 29 bytes, fewer than the 33 a 1-byte tag and a 32-byte root need (computed). With standard address scripts of at most 35 bytes (\rk{crypto/txscript/src/standard.rs} L19 to L48), 150 bytes of extra data remain, 144 after the prefix (computed). The root therefore has to sit at a position that does not depend on the version string, for example the last 33 bytes of the payload, with the prefix dropped or shortened when the script is long (reasoned).
+
+\paragraph{9. When the soft fork is sound.} Call the soft fork sound when (S1) every chain block on an upgraded node's selected chain carries a correct root, (S2) non-upgraded nodes return to the upgraded selected chain within a bounded depth, and (S3) hypothesis (H1) of Appendix~\ref{sec:goal-proofs} therefore holds for the value carried by every chain block buried deeper than that bound, so that Theorem~\ref{thm:sync} applies to it. S1 holds for every $\alpha$ under the one-block lag (reasoned, parts 1 and 2). S2 and S3 hold, by the reasoning above, when all of the following hold:
+\begin{enumerate}
+  \item the enforcing share $\alpha$, net of stalled hashrate, stays above $1/2$;
+  \item episodes stay in the merging regime with high probability, $s_{\max} + 2 \lambda D + z \sqrt{2 \lambda D} \le k$, which the zero-delay model puts at about $\alpha \ge 0.5$ for $D = 1$ second and $\alpha \ge 0.55$ for $D = 2$ seconds;
+  \item folds, including those of competing branches, finish before the next boundary on enforcing nodes, or stalls stay shorter than headroom$/\lambda$;
+  \item enforcing nodes must hold, in RAM or spilled to disk, the delta logs of the current epoch and the ten before it, which with no mutation cap grow with churn up to Kaspa's block limits (Section~\ref{sec:limits});
+  \item any red episode ends well within the finality duration, that is $L / ((2 \alpha - 1) \lambda) \ll 43{,}200$ seconds;
+  \item the undo journal covers the deepest compliant reorganization a node will face, or the node can rebuild its state in time.
+\end{enumerate}
+The confirmation depth a merchant on a non-upgraded node needs is then the episode depth, which Table~\ref{tab:sim} shows growing as $\alpha$ falls. A light client can check that a root is present and bound to a header (\rk{merkle.rs}), not that it is correct, so for it (H1) rests on the carrying block being on the upgraded selected chain at such a depth (reasoned). The soft fork is \emph{not} sound when $\alpha \le 1/2$: any red episode is then permanent, and even in the merging regime the two views differ after most blocks. It is also not sound when a red episode outlasts the finality depth, since the split is then permanent even for $\alpha > 1/2$, or when correlated late folds outlast headroom$/\lambda$, since a red episode then starts at every boundary (reasoned). The analysis does not cover delay explicitly, adversarial timing of releases or selfish mining against the rule, and no part of it has been tested on a network.
+
+\section{Evaluation Details}\label{sec:eval}
+\paragraph{Labels.} \emph{Measured} figures are deterministic hash counts and sizes from the benchmark and self-tests of reference implementation v0.9.9 on an Apple M1 Max with 10 cores and 32 GB of RAM. Its gates recheck the 1,000,000-coin figures, and a v0.9.9 run at 10,000,000 coins gives that column's 3,000-block hash counts, cancelled share, page-store and undo-journal sizes and snapshot frontier. Times were measured on one shared, loaded machine and are given as ratios: between builds, or, for the paced run, of fold time to the epoch's wall time. \emph{Computed} figures are arithmetic from the encoding or from measured values. \emph{Asserted or modelled} statements are marked as such. Sizes in MiB are binary megabytes.
+
+\paragraph{Workload.} The benchmark uses a synthetic, seeded workload: 1,000,000 or 10,000,000 live coins, $L = 16$, 1,000 changes per block (500 removals and 500 additions of entries of at most 88~B), with 70\% of spends drawn from recently created coins. It is not a model of mainnet churn.
+
+\begin{table}[!htbp]
+\centering
+\small
+\begin{tabular}{@{}P{0.34\textwidth}P{0.21\textwidth}P{0.21\textwidth}l@{}}
+\toprule
+Quantity & 1,000,000 coins & 10,000,000 coins & Kind \\
+\midrule
+Compressions per change, critical / background / total, $E = 250$, 500 blocks & 1.10 / 1.70 / 2.80 & not run & measured \\
+Same, $E = 1{,}000$, 2,000 blocks & 1.10 / 0.79 / 1.89 & not run & measured \\
+Same, $E = 1{,}000$, 3,000 blocks & 1.10 / 0.81 / 1.91 & 1.10 / 2.50 / 3.60 & measured \\
+Background compressions, 3,000 blocks & 2,416,671 & 7,505,484 & measured \\
+Spends cancelled within an epoch's delta & 34.7\% & 26.0\% & measured \\
+Critical-path compressions per 1,000-change block & 1,101.34 & 1,101.34 & computed \\
+Page store & 148.90 MiB in 65,536 pages & 1,522.19 MiB in 65,536 pages & measured \\
+Undo journal at the end of the three runs above & 20.42 / 73.78 / 117.71 MiB & 3,000 blocks: 133.32 MiB & measured \\
+In-RAM top levels ($L = 16$) & 9.00 MiB & 9.00 MiB & measured \\
+Snapshot sync, frontier peak & 51 entries, 8.7 KB & 64 entries, 9.5 KB & measured \\
+Burst event proofs, 10,000-mutation block & \multicolumn{2}{P{0.44\textwidth}}{1,197 B removal, 2,083 B addition} & measured \\
+50-key batch proof vs 50 single proofs, 5,000 coins & \multicolumn{2}{P{0.44\textwidth}}{22,038 B vs 49,728 B (55.7\%)} & measured \\
+Mutated proofs accepted by the verifiers & \multicolumn{2}{P{0.44\textwidth}}{0 of 55,217; under a two-segment epoch schedule, 0 of 51,420} & measured \\
+\bottomrule
+\end{tabular}
+\caption{Hash counts and sizes.}\label{tab:eval}
+\end{table}
+
+The in-RAM and RocksDB-backed engines report identical background hash counts. The background count depends on how much churn nets out within an epoch, so it depends on the workload. Between 1,000,000 and 10,000,000 coins the critical-path count stays at 1.10 per change while the background count triples. With 1,000,000 changes per epoch spread over 65,536 pages, every fold reads and rewrites essentially every page, each page holds ten times as many coins at the larger size, fewer changes share an updated path, and fewer spends cancel within the epoch (reasoned from the measured figures). A constant number of compressions per change does not mean constant work per change: the diff must be sorted, and the fold's cost grows with trie depth and with storage I/O, neither of which a hash count captures; the indicative fold times of Appendix~\ref{sec:glance} show this. 50,000,000 coins was not run: scaled up from the 10,000,000-coin run, the benchmark would need more memory than the machine has (projected, not measured).
+
+\paragraph{Times and memory in v0.9.9.} These were measured on the same machine with interleaved runs of the benchmark ($L = 16$, meter off, blocks fed every 2~ms), with the order of the builds rotated between rounds where noted, and are given as ratios. With the aarch64 hashing (a four-message BLAKE2b using NEON and the SHA3 extension, selected at run time and checked against the portable code for every tag, for lengths up to five blocks and for every remainder), the median per-block time was 0.66 to 0.68 times that of the portable path and the 99th percentile 0.67 to 0.79 times, at 1,000,000 and at 10,000,000 coins, against the same binary with the path switched off (measured). The hashing is the engine's only \rk{unsafe} code; the verifier does not use it. It changes no hash count: the gates reproduce the counts of Table~\ref{tab:eval} at 1,000,000 coins, and a 10,000,000-coin run reproduced 7,505,484 background compressions. Fold time, total CPU time and wall time did not change beyond the run-to-run spread (single runs of one build differed by up to about 20\%). Four fold threads instead of the default one cut the 1,000,000-coin fold time to 0.57 times (three rounds). In a paced run at 10,000,000 coins with one block every 100~ms, the mean fold took about 2.6\% of the 100-second epoch, and the slowest block took about an eighth of the block interval (one run). v0.9.9's peak RSS at 10,000,000 coins was 11.8 to 16.2~GB across runs; that is the benchmark process's peak, not a node memory figure.
+
+Each of the seven fuzz targets ran for 30 minutes on v0.9.9 without a crash, about 774 million inputs in all. The verifier targets look for crashes only. The repository's verification script reruns the vector, test, conformance, fuzz and benchmark checks.
+
+\subsection{Short runs against Testnet-10}\label{sec:live}
+The sidecar, fed by the bridge, has run against a local Testnet-10 node (\rk{kaspad} v2.0.1, 10 BPS), reading chain blocks and reorganizations over wRPC. The bridge starts at the live tip, so its root covers only coins created after the start point: spends of earlier coins are dropped and counted, and the root is not Testnet-10's UTXO commitment and cannot be compared with any root the node computes. These runs show that the sidecar and bridge follow a live chain and its reorganizations; they do not test correctness against an independent root, or mainnet set size and churn. All figures are measured and come from short runs.
+\begin{itemize}
+  \item \textbf{Run 1} (v0.9.4 sidecar, bridge through a local shim): 72.7 minutes of live chain blocks. The blue score advanced by 43,683, the sidecar crossed 44 epoch boundaries, and it applied 43,604 chain blocks, counting blocks applied again after a reorganization. Per applied block, the mergeset size had median 2, 95th percentile 4 and maximum 8, with no red block; the diff size had median 3, 95th percentile 30 and maximum 72 changes. The bridge saw 8,738 reorganization events, about 7,200 an hour, the deepest removing 18 chain blocks; none needed the undo journal beyond its window, and the bridge reported no gap. The sidecar's resident memory peaked at 179 MiB with 77,378 tracked coins at the end.
+  \item \textbf{v0.9.5 check:} about 4 minutes, 1,936 chain blocks, 397 reorganization events, two folds, no error.
+  \item \textbf{v0.9.6 gate 7:} 180 seconds, 1,635 chain-block posts, 349 reorganization events, 1,349 blocks accepted by the sidecar and one epoch boundary.
+\end{itemize}
+
+\subsection{Complexity budget}\label{sec:budget}
+What each deployment path adds to \rk{rusty-kaspa} at \rk{68cf8a5}, and what it would replace. Line counts are non-blank, non-comment lines of Rust outside test modules and test directories, from a simple line counter run over each source tree; another counter will give different numbers, so read them as sizes, not exact figures.
+
+\begin{table}[!htbp]
+\centering
+\small
+\begin{tabular}{@{}P{0.56\textwidth}P{0.22\textwidth}l@{}}
+\toprule
+Component & Size & Kind \\
+\midrule
+MuHash3072 today: \rk{crypto/muhash} and \rk{consensus/core/src/muhash.rs} & 359 + 61 lines & measured \\
+Files in \rk{consensus} outside tests and benchmarks that reference MuHash & 11 & measured \\
+E-PMT engine (\rk{crates/kaspa-epmt}): tree, pages, MMR, undo journal, RocksDB store with crash recovery, delta-log spilling, snapshot sync, aarch64 hashing & 7,328 lines & measured \\
+Proof verifier (\rk{crates/kaspa-epmt-verify}, \rk{no\_std}), all a light client needs, with the light-client rule & 1,879 lines & measured \\
+Adapter from \rk{rusty-kaspa} types (\rk{kaspa-epmt-virtual-hook}) & 391 lines & measured \\
+Shadow patch: files touched / source lines added / removed & 9 / 294 / 0 & measured \\
+Of which: new \rk{epmt\_shadow.rs} / \rk{processor.rs} / flags and wiring & 248 / 10 / 36 & measured \\
+Lockfile change (adds the E-PMT crates; moves \rk{blake2b\_simd} 1.0.2 to 1.0.5) & +31 / $-$10 lines & measured \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Path 1, shadow mode.} The patch above, or none at all with the sidecar. Nothing in it is consensus-critical: an E-PMT error turns the shadow off and block processing carries on, though a panic still exits the node (Section~\ref{sec:limits}).
+
+\paragraph{Path 2, coinbase commitment.} Not built. Beyond the shadow code it needs three consensus-critical changes: E-PMT must be computed and checked for every chain block that the virtual processor evaluates, across reorgs, not only at the selected tip; block-template construction must write the tagged root of the template's selected parent into the coinbase extra data; and the virtual processor must disqualify a chain block whose root is missing or wrong, alongside \rk{verify\_expected\_utxo\_state}. Its size is not estimated here.
+
+\paragraph{Path 3, header replacement.} Not built. It removes MuHash from consensus and replaces it in each of the 11 non-test files that reference it, including pruning-point UTXO-set import (\rk{consensus/src/consensus/utxo\_set\_override.rs}) and the genesis commitment (\rk{consensus/core/src/config/genesis.rs}).
+
+\paragraph{What the numbers say.} The consensus-critical code grows by more than an order of magnitude: about 7,700 lines of E-PMT engine and adapter against about 420 lines of MuHash. A node also keeps a second store, about 149~MiB of pages per million coins at the sizes measured, plus the undo journal and the delta logs, in RAM or spilled to disk (Section~\ref{sec:limits}). This is the main cost of the proposal, and the reason shadow mode comes first: it lets the engine run on real blocks before anyone has to trust it.
+
+\section{Reproducing the Figures}\label{app:repro}
+Everything below runs from a clone of the repository (implementation v0.9.9) with stable Rust and Python~3. Clone it into a folder named \rk{kaspa-epmt}, the name the shadow patch's path dependencies expect:
+\begin{verbatim}
+git clone https://github.com/KaspaKii/Soliton kaspa-epmt
+\end{verbatim}
+Hash counts and sizes are deterministic for the fixed seed and do not depend on the hardware; times do.
+
+\paragraph{Hash counts per change (Table~\ref{tab:eval}).} One command gives the critical-path and background figures at $E = 1{,}000$:
+\begin{verbatim}
+cargo run --release -p kaspa-epmt-bench --features rocksdb -- \
+  --coins 1000000 --blocks 2000 --epoch-width 1000 --muts 1000 \
+  --hybrid-pin-depth 16 --skip-per-block-pmt \
+  --rocksdb-path /tmp/epmt-e1000 --rocksdb-cache-mb 128
+\end{verbatim}
+The row \texttt{E-PMT (Async Hybrid)} reports \texttt{Crit/mut} 1.10 and \texttt{Bg/mut} 0.79; the line after it checks that the in-RAM and RocksDB engines made exactly the same number of background compressions (1,577,920). With \texttt{--blocks 500 --epoch-width 250} the same command gives 1.10 and 1.70, and with \texttt{--blocks 3000} it gives 1.10 and 0.81 (2,416,671). For 10,000,000 coins, \texttt{--coins 10000000 --blocks 3000 --hybrid-only} prints the hybrid engine's counts (1.10 and 2.50, 7,505,484 background compressions, 26.0\% of spends cancelled).
+
+\paragraph{Encodings and test vectors.} \texttt{python3 -I python/epmt.py} runs the Python reference self-tests; \texttt{python3 -I python/epmt.py --export-vectors DIR} regenerates \rk{vectors/epmt\_vectors.json} and \texttt{--export-lag-vectors DIR} regenerates \rk{vectors/epmt\_lag\_vectors.json}; each must match the committed file byte for byte. \texttt{cargo test --workspace} checks the Rust engines and verifier against the same vectors.
+
+\paragraph{Shadow patch.} With that clone next to the \rk{rusty-kaspa} checkout:
+\begin{verbatim}
+git clone https://github.com/kaspanet/rusty-kaspa && cd rusty-kaspa
+git checkout 68cf8a5
+git apply \
+  ../kaspa-epmt/integrations/rusty-kaspa-shadow/epmt-shadow-68cf8a5.patch
+cargo build -p kaspad && ./target/debug/kaspad --help | grep epmt
+cargo test -p kaspa-consensus --lib
+\end{verbatim}
+\rk{integrations/rusty-kaspa-shadow/VIRTUAL\_PROCESSOR\_PATCH.md} describes the smoke test and the known issues.
+
+\paragraph{Soft-fork model (Table~\ref{tab:sim}).} The command
+\begin{verbatim}
+python3 -I paper/sim_softfork.py 100000 \
+  0.2,0.3,0.4,0.5,0.55,0.6,0.67,0.75,0.8,0.9,0.95,0.99 3
+\end{verbatim}
+prints one line per run; the table gives means over the three runs and the percentile and maximum over them.
+
+
+\paragraph{Everything at once.} \texttt{./run\_v099\_gates.sh} runs the gates on a committed tree: Python self-tests, bridge and command-line tool tests, and vector reproduction (gate 1); the one-block lag, light-client, rollback and crash-recovery checks (gate 1b); the \rk{no\_std} and WASM builds, the WASM verifier and the TypeScript SDK under Node.js, the workspace tests and the adversarial mutants (gate 2); the \rk{rusty-kaspa} conformance and shadow-hook tests (gate 3); 30~s of each fuzz target (gate 4); the 1,000,000-coin benchmark (gates 5 and 6); and, with \texttt{EPMT\_LIVE\_WRPC} set to a node's wRPC address, a run of the bridge and a throwaway sidecar against that node (gate 7, optional). \texttt{./run\_fuzz\_long.sh} runs each fuzz target for 30 minutes.
+
+\end{document}

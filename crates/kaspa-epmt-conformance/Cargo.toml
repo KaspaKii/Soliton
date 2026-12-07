@@ -1,0 +1,17 @@
+[package]
+name = "kaspa-epmt-conformance"
+version = "0.9.9"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Checks the E-PMT entry encoding against rusty-kaspa's UtxoEntry; a new field fails the build"
+
+[dependencies]
+kaspa-epmt = { path = "../kaspa-epmt" }
+# Point to your local rusty-kaspa checkout or upstream git commit:
+#   kaspa-consensus-core = { path = "../../../rusty-kaspa/consensus/core" }
+#   kaspa-hashes = { path = "../../../rusty-kaspa/crypto/hashes" }
+kaspa-consensus-core = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "68cf8a5" }
+kaspa-hashes = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "68cf8a5" }
+
+[workspace]
+members = ["."]

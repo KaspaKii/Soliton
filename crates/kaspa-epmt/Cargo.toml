@@ -1,0 +1,25 @@
+[package]
+name = "kaspa-epmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "E-PMT (Spec v2.4): an epoch-pipelined Patricia-Merkle commitment to Kaspa's UTXO set"
+
+[features]
+default = ["serde"]
+serde = ["dep:serde"]
+rocksdb = ["dep:rocksdb"]
+
+[dependencies]
+kaspa-epmt-verify = { path = "../kaspa-epmt-verify" }
+blake2b_simd = "1.0.5"
+rayon = "1.10"
+thiserror = "1.0"
+serde = { version = "1.0", features = ["derive"], optional = true }
+rocksdb = { version = ">=0.24, <0.26", optional = true }
+
+[dev-dependencies]
+hex = "0.4"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

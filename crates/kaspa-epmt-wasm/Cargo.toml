@@ -1,0 +1,17 @@
+[package]
+name = "kaspa-epmt-wasm"
+version = "0.9.9"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "WASM build of kaspa-epmt-verify for Node.js and browsers"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kaspa-epmt-verify = { path = "../kaspa-epmt-verify", features = ["std", "wasm"] }
+wasm-bindgen = "0.2"
+
+[workspace]
+members = ["."]

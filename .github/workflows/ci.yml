@@ -1,0 +1,73 @@
+name: Soliton CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  python-and-vectors:
+    name: "Gate 1: Python Self-Tests, Vectors & Bridge"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Python self-tests and verify all three vector files
+        run: |
+          python3 -I python/epmt.py
+          tmp="$(mktemp -d)"
+          python3 -I python/epmt.py --export-vectors "$tmp/v.json"
+          diff -u vectors/epmt_vectors.json "$tmp/v.json"
+          python3 -I python/epmt.py --export-schedule-vectors "$tmp/s.json"
+          diff -u vectors/epmt_schedule_vectors.json "$tmp/s.json"
+          python3 -I python/epmt.py --export-lag-vectors "$tmp/l.json"
+          diff -u vectors/epmt_lag_vectors.json "$tmp/l.json"
+          grep -q "$(sha256sum vectors/epmt_vectors.json | cut -d' ' -f1)" spec/KIP-EPMT-v2.4.md
+          grep -q "$(sha256sum vectors/epmt_lag_vectors.json | cut -d' ' -f1)" spec/KIP-EPMT-v2.4.md
+          grep -q "$(sha256sum vectors/epmt_schedule_vectors.json | cut -d' ' -f1)" spec/KIP-EPMT-v2.4.md
+          python3 -I python/kaspad_bridge.py --self-test
+          python3 -I python/epmt_cli.py --self-test
+
+  rust-and-wasm:
+    name: "Gates 1b & 2: no_std, WASM, TS SDK & Workspace Tests"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-pack
+        run: cargo install wasm-pack --version 0.14.0 --locked
+      - name: Verify no_std and wasm32 compilation
+        run: |
+          cargo check -p kaspa-epmt-verify --no-default-features
+          cargo check -p kaspa-epmt-verify --no-default-features --features wasm
+          cargo check -p kaspa-epmt-verify --target wasm32-unknown-unknown --no-default-features --features wasm
+      - name: Build WASM and execute Node.js + TypeScript SDK tests
+        run: |
+          wasm-pack build crates/kaspa-epmt-wasm --target nodejs --out-dir ../../wasm-test/pkg-node
+          node wasm-test/verify_vectors_node.mjs
+          node sdk/ts/test_sdk_node.mjs
+      - name: Run full workspace test suite
+        run: cargo test --workspace -- --nocapture
+
+  conformance-and-shadow-hook:
+    name: "Gate 3: rusty-kaspa Conformance & Virtual Shadow Hook"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test rusty-kaspa UtxoEntry conformance
+        run: (cd crates/kaspa-epmt-conformance && cargo test)
+      - name: Test virtual-processor shadow hook
+        run: (cd integrations/rusty-kaspa-shadow/kaspa-epmt-virtual-hook && cargo test --no-default-features)
