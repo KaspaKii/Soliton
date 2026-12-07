@@ -15,4 +15,4 @@ cd integrations/rusty-kaspa-shadow/kaspa-epmt-virtual-hook
 RUSTFLAGS='-D warnings' cargo test
 ```
 
-The test passes with the default RocksDB feature and with `--no-default-features`. No test exercises the RocksDB open path. The sidecar and bridge, which need no patch, have run against a Testnet-10 node in short runs (see the paper's Evaluation section).
+The test passes with the default RocksDB feature and with `--no-default-features`. The patch's smoke test (`epmt-shadow-smoke-test.rs`) opens, restarts and rebuilds a RocksDB-backed shadow inside `kaspa-consensus`. The sidecar and bridge, which need no patch, have run against a Testnet-10 node in short runs (see the paper's Evaluation section).

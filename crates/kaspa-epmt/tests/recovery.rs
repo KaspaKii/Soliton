@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kaspa_epmt::{
-    compute_base_id_from_triple, encode_entry, make_key, CommitExtras, EpmtError, EpochUndoEntry,
-    Hash32, HybridEpmtEngine, HybridPmt, Key, MemSubtreeStore, Meter, PageWrite, Phase, Result,
-    SubtreeStore,
+    compute_base_id_from_triple, encode_entry, make_key, resume_epoch, CommitExtras, EpmtError,
+    EpochUndoEntry, Hash32, HybridEpmtEngine, HybridPmt, Key, MemSubtreeStore, Meter, PageWrite,
+    PersistedAnchor, Phase, Result, SegmentParams, SubtreeStore,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
@@ -131,11 +131,8 @@ fn advance<S: SubtreeStore + 'static>(
 }
 
 fn decode_anchor(raw: &[u8]) -> (Hash32, u64, [u8; 48], u16) {
-    assert_eq!(raw.len(), 90);
-    let h: Hash32 = raw[0..32].try_into().unwrap();
-    let bs = u64::from_le_bytes(raw[32..40].try_into().unwrap());
-    let bid: [u8; 48] = raw[40..88].try_into().unwrap();
-    (h, bs, bid, u16::from_le_bytes([raw[88], raw[89]]))
+    let a = PersistedAnchor::decode(raw).expect("current anchor format");
+    (a.block_hash, a.blue_score, a.base_id, a.pin_depth)
 }
 
 fn base_id_of<S: SubtreeStore>(hyb: &HybridPmt<S>) -> [u8; 48] {
@@ -286,7 +283,8 @@ impl SubtreeStore for SharedStore {
 
 /// Runs `chain` up to blue score 47 on an async engine whose anchor is persisted, drops it, and
 /// checks the anchor describes what the store holds: a fast reopen against it succeeds, and an
-/// engine resumed from it converges with an uninterrupted run.
+/// engine resumed from it below the sink's epoch matches an uninterrupted run at every block from
+/// the next opening block on, the sink and every later block included.
 fn check_anchor_after_drop<S, R>(g: &BTreeMap<Key, Vec<u8>>, chain: &[Block], store: S, reopen: R)
 where
     S: SubtreeStore + 'static,
@@ -316,16 +314,36 @@ where
     let fast = HybridPmt::reopen_from_store(PIN, reopen(), false, Some(&bid)).unwrap();
     assert_eq!(base_id_of(&fast), bid);
 
-    let mut resumed = HybridEpmtEngine::from_hybrid(fast, h, bs, E, K, FINALITY, None)
-        .unwrap()
-        .with_async_pipeline(true);
+    // Resume as a restarting node at sink 47 does: at the opening block of the epoch
+    // `resume_epoch` picks, then replay the chain after it.
+    let t = resume_epoch(4, 4, fast.resume_floor(4).unwrap()).unwrap();
+    assert_eq!(t, 1);
+    let opening = chain.iter().find(|b| b.bs / E == t).unwrap();
+    let anchor = PersistedAnchor::decode(&raw).unwrap();
+    let segment = SegmentParams {
+        start_blue_score: 0,
+        epoch_width: E,
+        ghostdag_k: K,
+        finality_depth: FINALITY,
+    };
+    let mut resumed = HybridEpmtEngine::resume(
+        fast,
+        &anchor,
+        opening.hash,
+        opening.bs,
+        &[segment],
+        ANCHOR_KEY,
+    )
+    .unwrap()
+    .with_async_pipeline(true);
     let mut reference = engine(g, PIN, MemSubtreeStore::new(), false);
+    let mut checked = 0;
     for b in chain {
         advance(&mut reference, b, None).unwrap();
-        if b.bs > bs {
+        if b.bs > opening.bs {
             advance(&mut resumed, b, None).unwrap();
         }
-        if b.bs >= 50 {
+        if b.bs >= (t + 1) * E {
             assert_eq!(
                 resumed.utxo_commitment, reference.utxo_commitment,
                 "bs {}",
@@ -337,8 +355,10 @@ where
                 "bs {}",
                 b.bs
             );
+            checked += 1;
         }
     }
+    assert!(checked > 40, "{checked} blocks checked");
 }
 
 #[test]
@@ -706,14 +726,14 @@ fn spilled_fold_rejects_remove_then_add_like_in_memory_fold() {
         let len = std::fs::metadata(&spill_file).unwrap().len();
         let before = (spill.epoch_id, spill.last_blue_score, spill.utxo_commitment);
         let last = chain.last().unwrap();
-        assert!(matches!(
-            advance(&mut mem, last, None),
-            Err(EpmtError::RecreatedSpentKey)
-        ));
-        assert!(matches!(
-            advance(&mut spill, last, None),
-            Err(EpmtError::RecreatedSpentKey)
-        ));
+        // Both name the block that re-created the spent outpoint, not the boundary block.
+        let named = EpmtError::InvalidBlockDiff {
+            block_hash: block_hash(10, 15),
+            blue_score: 15,
+            reason: Box::new(EpmtError::RecreatedSpentKey),
+        };
+        assert_eq!(advance(&mut mem, last, None), Err(named.clone()));
+        assert_eq!(advance(&mut spill, last, None), Err(named));
         assert_eq!(
             (spill.epoch_id, spill.last_blue_score, spill.utxo_commitment),
             before

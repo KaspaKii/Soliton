@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 pub mod error;
 pub mod hash;
 pub mod hybrid;
@@ -17,9 +19,10 @@ pub use hash::{
 #[cfg(feature = "rocksdb")]
 pub use hybrid::RocksSubtreeStore;
 pub use hybrid::{
-    recommended_pin_depth, top_bits, CommitExtras, EpochUndoEntry, HybridEpmtEngine, HybridPmt,
-    MemSubtreeStore, PageWrite, SubtreeStore, SubtreeTriple, TopArena, DEFAULT_MAX_UNDO_EPOCHS,
-    MAX_UNDO_OPS,
+    engine_params_digest, recommended_pin_depth, resume_epoch, top_bits, CommitExtras,
+    EpochUndoEntry, HybridEpmtEngine, HybridPmt, MemSubtreeStore, PageWrite, PersistedAnchor,
+    SubtreeStore, SubtreeTriple, TopArena, UtxoStepBack, DEFAULT_MAX_UNDO_EPOCHS, MAX_UNDO_OPS,
+    RESUME_EPOCHS_BELOW_SINK,
 };
 pub use mmr::{
     build_diff_merkle_proof, build_mmr_inclusion_proof, diff_merkle_root,
@@ -30,7 +33,7 @@ pub use proof::{
     generate_batch_proof, generate_delta_event_proof, generate_proof, verify_batch_proof,
     verify_batch_proof_with_schedule, verify_delta_event_proof,
     verify_delta_event_proof_with_schedule, verify_proof, verify_proof_with_schedule,
-    DeltaEpochSlot, DeltaEventKind, DeltaEventOutcome, ProofOutcome, VerifiedBatchProof,
+    DeltaEpochSlot, DeltaEventKind, DeltaEventOutcome, DeltaWindowIndex, ProofOutcome, VerifiedBatchProof,
     VerifiedDeltaEvent, VerifiedProof, MAX_BATCH_KEYS, MAX_DIFF_PAGES,
 };
 pub use snapshot::{

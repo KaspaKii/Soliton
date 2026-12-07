@@ -7,8 +7,44 @@ use blake2b_simd::Params;
 use crate::error::{EpmtError, Result};
 use crate::{Key, INLINE_LEAF_MAX_LEN};
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[allow(unsafe_code)]
 mod neon;
+
+/// Environment variable that forces the portable BLAKE2b path on aarch64.
+pub(crate) const PORTABLE_SWITCH: &str = "EPMT_PORTABLE_BLAKE2B";
+
+/// True when a value of `EPMT_PORTABLE_BLAKE2B` asks for the portable path: `1`, `true` or `yes`,
+/// ignoring ASCII case. Unset, empty or any other value (`0`, `false`, `no`) leaves the choice to
+/// CPU detection.
+#[cfg_attr(not(all(target_arch = "aarch64", target_endian = "little")), allow(dead_code))]
+fn portable_switch_forces(value: Option<&std::ffi::OsStr>) -> bool {
+    match value.and_then(|v| v.to_str()) {
+        Some(v) => ["1", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)),
+        None => false,
+    }
+}
+
+/// BLAKE2b implementation used by the batched hash functions (`h48_4way`, `h48_many*`,
+/// `compute_leaf_hashes_*`). Digests are identical on both.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blake2bBackend {
+    /// Multi-message NEON with the SHA3 extension (little-endian aarch64).
+    Neon,
+    /// `blake2b_simd`.
+    Portable,
+}
+
+/// Which backend this process uses. Fixed at the first call (the switch is read once).
+#[doc(hidden)]
+pub fn blake2b_backend() -> Blake2bBackend {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if neon::enabled() {
+        return Blake2bBackend::Neon;
+    }
+    Blake2bBackend::Portable
+}
 
 pub type Hash48 = [u8; 48];
 pub type Hash32 = [u8; 32];
@@ -224,7 +260,7 @@ pub fn h48_4way(
         }
     };
     let mut out = [[0u8; 48]; 4];
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if neon::enabled() {
         neon_hash48_4(tag, params, inputs, &mut out);
         return out;
@@ -244,7 +280,7 @@ pub fn h48_4way(
 
 /// aarch64 with SHA3: four inputs through the NEON path, falling back to pairs and then to
 /// single hashes when block counts differ. Same digests as `blake2b_simd`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 fn neon_hash48_4(tag: &[u8], params: &Params, inputs: [&[u8]; 4], out: &mut [Hash48; 4]) {
     let init = neon::init_h(48, tag);
     if neon::hash4(&init, inputs, out) {
@@ -288,7 +324,7 @@ pub fn h48_many_into(
         }
     };
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if neon::enabled() {
         // Groups of four, then a pair, then one: a two-lane call costs as much per message as a
         // four-lane one, so a remainder never pays for idle lanes.
@@ -605,6 +641,149 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn portable_switch_accepts_only_explicit_yes_values() {
+        use std::ffi::OsStr;
+        for v in ["1", "true", "TRUE", "True", "yes", "YES", "Yes"] {
+            assert!(portable_switch_forces(Some(OsStr::new(v))), "{v:?} must force portable");
+        }
+        for v in ["", "0", "false", "FALSE", "no", "off", " 1", "1 ", "2", "y", "on", "truthy"] {
+            assert!(!portable_switch_forces(Some(OsStr::new(v))), "{v:?} must leave auto");
+        }
+        assert!(!portable_switch_forces(None));
+    }
+
+    const ALL_TAGS: [&[u8]; 15] = [
+        TAG_REC, TAG_LEAF_IN, TAG_LEAF_H, TAG_NODE, TAG_EMPTY, TAG_BASE, TAG_DPAGE, TAG_DNODE,
+        TAG_DROOT, TAG_MMR_L, TAG_MMR_N, TAG_MMR_R, TAG_DEMPTY, TAG_EPOCH, TAG_HDR,
+    ];
+
+    fn reference_len(tag: &[u8], outlen: usize, x: &[u8]) -> Vec<u8> {
+        let mut p = Params::new();
+        p.hash_length(outlen).personal(tag);
+        p.hash(x).as_bytes().to_vec()
+    }
+
+    fn filled(len: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed | 1;
+        (0..len).map(|_| xs(&mut s) as u8).collect()
+    }
+
+    /// On little-endian aarch64 with SHA3 the batched functions must use NEON unless the switch
+    /// asks for the portable path; everywhere else they must use the portable path.
+    #[test]
+    fn blake2b_backend_follows_switch_and_cpu() {
+        let forced = portable_switch_forces(std::env::var_os(PORTABLE_SWITCH).as_deref());
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let cpu = std::arch::is_aarch64_feature_detected!("sha3");
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        let cpu = false;
+        // Every Apple aarch64 CPU has SHA3; the target enables it at compile time.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert!(cpu, "aarch64 macOS without SHA3");
+        let want = if cpu && !forced { Blake2bBackend::Neon } else { Blake2bBackend::Portable };
+        eprintln!("blake2b backend: {:?} (cpu sha3: {cpu}, portable switch: {forced})", blake2b_backend());
+        assert_eq!(blake2b_backend(), want);
+    }
+
+    /// The NEON kernel against `blake2b_simd`: every tag, 48- and 32-byte digests, every length
+    /// 0..=1100 and long inputs, in four- and two-lane calls whose lanes share a block count but
+    /// differ in length and content.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn neon_kernel_matches_portable_every_length_tag_and_size() {
+        if !neon::enabled() {
+            eprintln!("NEON path disabled in this process; kernel comparison skipped");
+            return;
+        }
+        let long = [1152usize, 1280, 2048, 4095, 4096, 4097, 65535, 65536, 65537];
+        let lens: Vec<usize> = (0..=1100).chain(long).collect();
+        let mut calls = 0u64;
+        for (ti, tag) in ALL_TAGS.iter().enumerate() {
+            for outlen in [48usize, 32] {
+                let init = neon::init_h(outlen, tag);
+                for &len in &lens {
+                    // Lanes of the same block count: len, the block's first and last lengths, and
+                    // one in between.
+                    let nb = len.div_ceil(128).max(1);
+                    let first = if len == 0 { 0 } else { (nb - 1) * 128 + 1 };
+                    let last = nb * 128;
+                    let lane_lens = [len, first, last, (first + last) / 2];
+                    let bufs: Vec<Vec<u8>> = lane_lens
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &l)| filled(l, (ti * 1_000_003 + len * 7 + k) as u64))
+                        .collect();
+                    let mut out4 = [[0u8; 48]; 4];
+                    let x4 = [&bufs[0][..], &bufs[1][..], &bufs[2][..], &bufs[3][..]];
+                    assert!(neon::hash4(&init, x4, &mut out4), "hash4 refused len {len}");
+                    let mut out2 = [[0u8; 48]; 2];
+                    assert!(neon::hash2(&init, [x4[3], x4[0]], &mut out2), "hash2 refused len {len}");
+                    for k in 0..4 {
+                        let want = reference_len(tag, outlen, x4[k]);
+                        assert_eq!(&out4[k][..outlen], &want[..], "hash4 tag {tag:?} out {outlen} len {}", x4[k].len());
+                    }
+                    assert_eq!(&out2[0][..outlen], &reference_len(tag, outlen, x4[3])[..]);
+                    assert_eq!(&out2[1][..outlen], &reference_len(tag, outlen, x4[0])[..]);
+                    calls += 2;
+                }
+            }
+        }
+        assert!(calls > 0);
+    }
+
+    /// The public batched functions against one-at-a-time `blake2b_simd` for every batch size
+    /// 1..=9, with all lanes of one length and with mixed lengths, including long inputs.
+    #[test]
+    fn batched_h48_matches_reference_batches_one_to_nine() {
+        let lens = [
+            0usize, 1, 88, 127, 128, 129, 255, 256, 257, 640, 641, 768, 1024, 1100, 1280, 4096,
+            65537,
+        ];
+        let mut s = 0x0aa6_4b1a_u64;
+        for (ti, tag) in ALL_TAGS.iter().enumerate() {
+            for n in 1..=9usize {
+                // Equal lengths.
+                for &len in &lens {
+                    let bufs: Vec<Vec<u8>> =
+                        (0..n).map(|k| filled(len, (ti * 977 + n * 31 + k) as u64 + len as u64)).collect();
+                    check_batch(tag, &bufs);
+                }
+                // Mixed lengths: from the list, and random lengths up to five blocks.
+                for _ in 0..12 {
+                    let bufs: Vec<Vec<u8>> = (0..n)
+                        .map(|_| {
+                            let len = if xs(&mut s) % 2 == 0 {
+                                lens[(xs(&mut s) % lens.len() as u64) as usize]
+                            } else {
+                                (xs(&mut s) % 641) as usize
+                            };
+                            filled(len, xs(&mut s))
+                        })
+                        .collect();
+                    check_batch(tag, &bufs);
+                }
+            }
+        }
+    }
+
+    fn check_batch(tag: &[u8], bufs: &[Vec<u8>]) {
+        let refs: Vec<&[u8]> = bufs.iter().map(|b| b.as_slice()).collect();
+        let want: Vec<Hash48> = refs.iter().map(|x| reference(tag, x)).collect();
+        let mut out = vec![[0u8; 48]; refs.len()];
+        h48_many_into(tag, &refs, &mut out, None, Phase::Unmetered);
+        assert_eq!(out, want, "h48_many_into tag {tag:?} lens {:?}", lens_of(&refs));
+        assert_eq!(h48_many(tag, &refs, None, Phase::Unmetered), want, "h48_many tag {tag:?}");
+        if refs.len() >= 4 {
+            let four = h48_4way(tag, [refs[0], refs[1], refs[2], refs[3]], None, Phase::Unmetered);
+            assert_eq!(&four[..], &want[..4], "h48_4way tag {tag:?} lens {:?}", lens_of(&refs[..4]));
+        }
+    }
+
+    fn lens_of(refs: &[&[u8]]) -> Vec<usize> {
+        refs.iter().map(|x| x.len()).collect()
     }
 
     #[test]

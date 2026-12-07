@@ -38,7 +38,7 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "kaspa-epmt-verify"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "blake2b_simd",
  "wasm-bindgen",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "kaspa-epmt-wasm"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "kaspa-epmt-verify",
  "wasm-bindgen",

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-E-PMT v2.4 / Crate v0.9.9 (Epoch-Pipelined Patricia-Merkle Tree) reference implementation.
+E-PMT v2.4 / Crate v0.9.10 (Epoch-Pipelined Patricia-Merkle Tree) reference implementation.
 Standalone BLAKE2b-only UTXO commitment for Kaspa (1..32 BPS defined in rusty-kaspa; higher rates projected).
 
 Spec v2.4 Overview:
@@ -24,8 +24,9 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+from collections import deque
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 MAX_U48 = (1 << 48) - 1
 KEY_LEN = 36
@@ -118,8 +119,8 @@ def finality_depth_for_bps(bps: int) -> int:
 
 def validate_epoch_width(
     epoch_width: int,
-    ghostdag_k: int = 0,
-    finality_depth: int = KASPA_FINALITY_DEPTH_10BPS,
+    ghostdag_k: int,
+    finality_depth: int,
 ) -> None:
     if epoch_width <= ghostdag_k + 1:
         raise ValueError(
@@ -202,6 +203,11 @@ class EpochSchedule:
                 if p.epoch_width <= params[i - 1].ghostdag_k + 1:
                     raise ScheduleError(
                         f"segment {i}: epoch_width {p.epoch_width} must be > previous ghostdag_k + 1"
+                    )
+                if params[i - 1].epoch_width <= p.ghostdag_k + 1:
+                    raise ScheduleError(
+                        f"segment {i}: previous epoch_width {params[i - 1].epoch_width} "
+                        f"must be > ghostdag_k + 1 ({p.ghostdag_k} + 1)"
                     )
                 start_epoch_id = _next_start_epoch_id(segs[i - 1], p.start_blue_score, i)
             segs.append(EpochSegment(p.start_blue_score, start_epoch_id, p.epoch_width))
@@ -289,20 +295,28 @@ def encode_entry(
     return hdr + script
 
 
-def decode_entry(data: bytes) -> Tuple[int, int, bool, int, Optional[bytes], bytes]:
+def validate_entry(data: bytes) -> None:
+    """Section 4.2 validity without decoding: 20-byte header, version 0x01, reserved flag bits
+    zero, and 32 covenant_id bytes when that flag is set. Engines reject a block with an invalid
+    entry, and verifiers reject a proof that would return one."""
     if len(data) < 20:
         raise ValueError("truncated UTXO entry")
-    ver, flags, amount, block_daa_score, spk_version = struct.unpack("<BBQQH", data[:20])
-    if ver != ENTRY_VERSION:
-        raise ValueError(f"unsupported entry version {ver}")
+    if data[0] != ENTRY_VERSION:
+        raise ValueError(f"unsupported entry version {data[0]}")
+    flags = data[1]
     if (flags & ~FLAGS_VALID_MASK) != 0:
         raise ValueError(f"reserved entry flags set: {flags:#x}")
+    if flags & FLAG_HAS_COVENANT_ID and len(data) < 52:
+        raise ValueError("truncated covenant_id in UTXO entry")
+
+
+def decode_entry(data: bytes) -> Tuple[int, int, bool, int, Optional[bytes], bytes]:
+    validate_entry(data)
+    _ver, flags, amount, block_daa_score, spk_version = struct.unpack("<BBQQH", data[:20])
     is_coinbase = bool(flags & FLAG_IS_COINBASE)
     pos = 20
     covenant_id: Optional[bytes] = None
     if flags & FLAG_HAS_COVENANT_ID:
-        if len(data) < 52:
-            raise ValueError("truncated covenant_id in UTXO entry")
         covenant_id = data[20:52]
         pos = 52
     return amount, block_daa_score, is_coinbase, spk_version, covenant_id, data[pos:]
@@ -671,6 +685,7 @@ def build_pmt_from_dict(
     leaves = []
     for key in sorted(utxos.keys()):
         entry = utxos[key]
+        validate_entry(entry)
         lh = compute_leaf_hash(key, entry, m, phase)
         leaves.append(make_leaf_from_hash(key, len(entry), lh))
     return build_from_sorted_leaves(leaves, m, phase)
@@ -1098,8 +1113,14 @@ def hash_block_diff(
     if not rems and not adds:
         return None, [], []
 
+    # Spec 6 step 4: a diff with more than MAX_DIFF_PAGES pages could be committed but never proven.
+    n_pages = -(-len(rems) // PAGE_SIZE) + -(-len(adds) // PAGE_SIZE)
+    if n_pages > MAX_DIFF_PAGES:
+        raise ValueError(f"block diff has {n_pages} pages, above MAX_DIFF_PAGES ({MAX_DIFF_PAGES})")
+
     hashed_adds: List[Tuple[bytes, int, bytes]] = []
     for k, entry in adds:
+        validate_entry(entry)  # Spec 4.2: only valid entries are committed (in key order)
         lh = compute_leaf_hash(k, entry, meter, "crit")
         hashed_adds.append((k, len(entry), lh))
 
@@ -1202,9 +1223,9 @@ class EPMTState:
         initial_utxos: Dict[bytes, bytes],
         block_hash: bytes,
         blue_score: int,
-        epoch_width: int = DEFAULT_EPOCH_WIDTH,
-        ghostdag_k: int = 0,
-        finality_depth: int = KASPA_FINALITY_DEPTH_10BPS,
+        epoch_width: int,
+        ghostdag_k: int,
+        finality_depth: int,
         meter: Optional[Meter] = None,
     ) -> "EPMTState":
         if len(block_hash) != 32:
@@ -1293,6 +1314,10 @@ class EPMTState:
             )
         m = meter or _NULL_METER
         new_epoch = self.schedule.epoch_id(blue_score)
+        if new_epoch < self.epoch_id:
+            raise ValueError(
+                f"blue_score epoch regressed on selected chain (parent={self.epoch_id}, child={new_epoch})"
+            )
         de = new_epoch - self.epoch_id
         if de >= 2:
             raise ValueError(
@@ -1538,6 +1563,7 @@ def verify_proof(
     elif term_tag == 0x01:
         elen = struct.unpack("<I", r.take(4))[0]
         entry = r.take(elen)
+        validate_entry(entry)
         h = compute_leaf_hash(key, entry, _NULL_METER, "none")
         c, b = 1, elen
         is_member = True
@@ -1747,67 +1773,70 @@ def verify_batch_proof(
                 raise ValueError("stub count must be >= 1")
             return sh, sc, sb
 
-        def parse_node(
-            subset: List[Tuple[int, bytes]],
-            parent_d: int,
-            constraints: List[Tuple[int, int]],
+        def combine(
+            d: int, left: Tuple[bytes, int, int], right: Tuple[bytes, int, int]
         ) -> Tuple[bytes, int, int]:
+            hL, cL, bL = left
+            hR, cR, bR = right
+            tot_c = cL + cR
+            tot_b = bL + bR
+            if tot_c > MAX_U48 or tot_b > MAX_U48:
+                raise ValueError("batch proof u48 overflow")
+            nh = _NULL_METER.h48(
+                TAG_NODE,
+                struct.pack("<H", d)
+                + pack_u48(cL)
+                + pack_u48(bL)
+                + pack_u48(cR)
+                + pack_u48(bR)
+                + hL
+                + hR,
+                "none",
+            )
+            return nh, tot_c, tot_b
+
+        # Pre-order read with an explicit stack instead of recursion. The keys routed to a node
+        # are order[lo:hi], one index array partitioned in place (stable), so memory is
+        # O(|K| + depth). Each pending entry is [d, mid, hi, left], left set once complete.
+        order = list(range(len(keys)))
+        path: List[list] = []
+        lo, hi = 0, len(keys)
+        while True:
             tag = r.take(1)[0]
             if tag == 0x00:
                 d = struct.unpack("<H", r.take(2))[0]
-                if d >= 288 or d <= parent_d:
+                if d >= 288 or (path and d <= path[-1][0]):
                     raise ValueError("split depth out of bounds or not strictly increasing")
-                left_sub = [item for item in subset if get_bit(item[1], d) == 0]
-                right_sub = [item for item in subset if get_bit(item[1], d) == 1]
-
-                if not left_sub:
-                    hL, cL, bL = read_stub()
+                zeros = [ix for ix in order[lo:hi] if get_bit(keys[ix], d) == 0]
+                ones = [ix for ix in order[lo:hi] if get_bit(keys[ix], d) == 1]
+                mid = lo + len(zeros)
+                order[lo:hi] = zeros + ones
+                if mid == lo:
+                    path.append([d, mid, hi, read_stub()])
+                    lo = mid
                 else:
-                    constraints.append((d, 0))
-                    hL, cL, bL = parse_node(left_sub, d, constraints)
-                    constraints.pop()
-
-                if not right_sub:
-                    hR, cR, bR = read_stub()
-                else:
-                    constraints.append((d, 1))
-                    hR, cR, bR = parse_node(right_sub, d, constraints)
-                    constraints.pop()
-
-                tot_c = cL + cR
-                tot_b = bL + bR
-                if tot_c > MAX_U48 or tot_b > MAX_U48:
-                    raise ValueError("batch proof u48 overflow")
-                nh = _NULL_METER.h48(
-                    TAG_NODE,
-                    struct.pack("<H", d)
-                    + pack_u48(cL)
-                    + pack_u48(bL)
-                    + pack_u48(cR)
-                    + pack_u48(bR)
-                    + hL
-                    + hR,
-                    "none",
-                )
-                return nh, tot_c, tot_b
+                    path.append([d, mid, hi, None])
+                    hi = mid
+                continue
 
             if tag == 0x01:
                 match_idx, elen = struct.unpack("<II", r.take(8))
-                if match_idx >= len(subset):
+                if match_idx >= hi - lo:
                     raise ValueError("batch member match_idx out of bounds")
                 entry = r.take(elen)
-                orig_idx, matched_key = subset[match_idx]
-                lh = compute_leaf_hash(matched_key, entry, _NULL_METER, "none")
+                validate_entry(entry)
+                orig_idx = order[lo + match_idx]
+                lh = compute_leaf_hash(keys[orig_idx], entry, _NULL_METER, "none")
                 outcomes[orig_idx] = entry
-                return lh, 1, elen
-
-            if tag == 0x02:
+                done = (lh, 1, elen)
+            elif tag == 0x02:
                 k_prime = r.take(36)
-                for _, qk in subset:
-                    if k_prime == qk:
+                for ix in order[lo:hi]:
+                    if k_prime == keys[ix]:
                         raise ValueError("0x02 absence terminal equals queried key")
-                for cd, cbit in constraints:
-                    if get_bit(k_prime, cd) != cbit:
+                # An ancestor constrains bit d to 0 while its left child is read, then to 1.
+                for p in path:
+                    if get_bit(k_prime, p[0]) != (0 if p[3] is None else 1):
                         raise ValueError("0x02 terminal disagrees with ancestor split bit")
                 elen = struct.unpack("<I", r.take(4))[0]
                 if elen <= INLINE_LEAF_MAX_LEN:
@@ -1820,12 +1849,27 @@ def verify_batch_proof(
                     lh = _NULL_METER.h48(
                         TAG_LEAF_H, k_prime + struct.pack("<I", elen) + v_prime, "none"
                     )
-                return lh, 1, elen
+                done = (lh, 1, elen)
+            else:
+                raise ValueError(f"unknown batch node tag {tag:#x}")
 
-            raise ValueError(f"unknown batch node tag {tag:#x}")
-
-        indexed = list(enumerate(keys))
-        h, c, b = parse_node(indexed, -1, [])
+            # Hand the finished subtree to its parent; climb while parents are complete.
+            resume = False
+            while path:
+                top = path[-1]
+                if top[3] is None:
+                    top[3] = done
+                    if top[1] < top[2]:
+                        lo, hi = top[1], top[2]
+                        resume = True
+                        break
+                    done = combine(top[0], done, read_stub())
+                else:
+                    done = combine(top[0], top[3], done)
+                path.pop()
+            if not resume:
+                break
+        h, c, b = done
     else:
         raise ValueError(f"unknown batch root tag {root_tag:#x}")
 
@@ -2066,6 +2110,7 @@ def verify_delta_event_proof(
 
     if event_kind == 1:
         entry = r.take(exp_entry_len)
+        validate_entry(entry)
         if compute_leaf_hash(key, entry, _NULL_METER, "none") != exp_leaf_hash:
             raise ValueError("added entry hash mismatch")
         added_entry_out = entry
@@ -2123,6 +2168,24 @@ def verify_delta_event_proof(
 # ---------------------------------------------------------------------------
 
 
+# Records-response caps a snapshot server enforces (Rust `snapshot::MAX_RECORDS_PER_RESPONSE`,
+# `MAX_RECORD_BYTES_PER_RESPONSE`, `MAX_EXPAND_LEVELS`); the sync client clamps its caps to them.
+MAX_RECORDS_PER_RESPONSE = 4_096
+MAX_RECORD_BYTES_PER_RESPONSE = 1 << 20
+MAX_EXPAND_LEVELS = 12
+
+
+# Wire size of one top-down expansion edge (Spec Section 9.5); equals Rust `ExpansionEdge::WIRE_LEN`.
+EXPANSION_EDGE_WIRE_LEN = 170
+
+
+def records_response_allowed(count: int, nbytes: int) -> bool:
+    """Whether a subtree of `count` records and `nbytes` entry bytes fits one records response."""
+    return count <= MAX_RECORDS_PER_RESPONSE and (
+        count <= 1 or nbytes <= MAX_RECORD_BYTES_PER_RESPONSE
+    )
+
+
 class HonestSnapshotPeer:
     def __init__(self, state: EPMTState, base_utxos: Dict[bytes, bytes]) -> None:
         self.state = state
@@ -2147,10 +2210,11 @@ class HonestSnapshotPeer:
         node = self.by_hash.get(node_hash)
         if not isinstance(node, Node):
             raise ValueError("cannot expand missing or leaf node")
+        max_levels = min(max_levels, MAX_EXPAND_LEVELS)
         edges: List[Tuple[bytes, int, int, int, bytes, int, int, bytes]] = []
-        queue: List[Tuple[Node, int]] = [(node, 0)]
+        queue: Deque[Tuple[Node, int]] = deque([(node, 0)])
         while queue:
-            cur, lvl = queue.pop(0)
+            cur, lvl = queue.popleft()
             edges.append(
                 (
                     cur.h,
@@ -2175,16 +2239,17 @@ class HonestSnapshotPeer:
         node = self.by_hash.get(node_hash)
         if node is None:
             raise ValueError("missing subtree")
+        if not records_response_allowed(node.count, node.nbytes):
+            raise ValueError("subtree exceeds the records response cap")
         out: List[Tuple[bytes, bytes]] = []
-
-        def collect(cur: TreeNode) -> None:
+        stack: List[TreeNode] = [node]
+        while stack:
+            cur = stack.pop()
             if isinstance(cur, Leaf):
                 out.append((cur.key, self.utxos[cur.key]))
             else:
-                collect(cur.left)
-                collect(cur.right)
-
-        collect(node)
+                stack.append(cur.right)
+                stack.append(cur.left)
         return out
 
 
@@ -2201,6 +2266,143 @@ class SnapshotStats:
     faulted_peers: int
 
 
+def _verify_expansion_ordered(
+    root_h: bytes,
+    root_c: int,
+    root_b: int,
+    parent_d: int,
+    edges: Sequence[Tuple[bytes, int, int, int, bytes, int, int, bytes]],
+    max_edges: int,
+) -> List[Tuple[bytes, int, int, int]]:
+    """Spec Section 9.5; mirrors Rust `verify_expansion_ordered`. Returns the unexpanded revealed
+    nodes `(h, c, b, d)` in left-to-right key order."""
+    if not edges or len(edges) > max_edges:
+        raise ValueError("invalid expansion edge count")
+    local: Dict[bytes, Tuple[int, int, int]] = {root_h: (root_c, root_b, parent_d)}
+    children: Dict[bytes, Tuple[bytes, bytes]] = {}
+    for ph, d, cL, bL, hL, cR, bR, hR in edges:
+        if ph not in local:
+            raise ValueError("unlinked expansion edge")
+        exp_c, exp_b, pd = local.pop(ph)
+        if not (0 <= d < 288) or d <= pd:
+            raise ValueError("invalid split depth in expansion")
+        if cL < 1 or cR < 1 or cL + cR != exp_c or bL + bR != exp_b:
+            raise ValueError("expansion count/bytes mismatch")
+        if hL == hR or hL in local or hR in local or hL in children or hR in children:
+            raise ValueError("duplicate hash in expansion")
+        calc = _NULL_METER.h48(
+            TAG_NODE,
+            struct.pack("<H", d) + pack_u48(cL) + pack_u48(bL) + pack_u48(cR) + pack_u48(bR) + hL + hR,
+            "none",
+        )
+        if calc != ph:
+            raise ValueError("expansion hash mismatch")
+        children[ph] = (hL, hR)
+        local[hL] = (cL, bL, d)
+        local[hR] = (cR, bR, d)
+    ordered: List[Tuple[bytes, int, int, int]] = []
+    stack = [root_h]
+    while stack:
+        cur = stack.pop()
+        if cur in children:
+            hL, hR = children[cur]
+            stack.append(hR)
+            stack.append(hL)
+        elif cur in local:
+            c, b, d = local[cur]
+            ordered.append((cur, c, b, d))
+        else:
+            raise ValueError("broken expansion DAG")
+    if len(ordered) != len(local):
+        raise ValueError("unreachable leaves in expansion")
+    return ordered
+
+
+def _verify_records_chunk(
+    recs: Sequence[Tuple[bytes, bytes]],
+    h: bytes,
+    c: int,
+    b: int,
+    prev_key: Optional[bytes],
+) -> None:
+    """Spec Section 9.6 step 4; mirrors Rust `verify_records_chunk`. Sizes and key order are
+    checked before any hashing."""
+    if len(recs) != c:
+        raise ValueError("record count mismatch")
+    total_b = 0
+    prev_k = prev_key
+    for k, e in recs:
+        if len(k) != KEY_LEN:
+            raise ValueError("bad key width")
+        if prev_k is not None and k <= prev_k:
+            raise ValueError("records not strictly ascending across chunks")
+        prev_k = k
+        if len(e) > 0xFFFFFFFF:
+            raise ValueError("entry length exceeds u32")
+        validate_entry(e)  # Spec 4.2: refused before any hashing
+        total_b += len(e)
+    if total_b != b:
+        raise ValueError("record byte total mismatch")
+    leaves = [make_leaf_from_hash(k, len(e), compute_leaf_hash(k, e, _NULL_METER, "none")) for k, e in recs]
+    rebuilt = build_from_sorted_leaves(leaves, _NULL_METER, "none")
+    if rebuilt is None or rebuilt.h != h:
+        raise ValueError("rebuilt subtree hash mismatch")
+
+
+class _CanonicalJoin:
+    """Joins verified records subtrees, in key order, into the canonical root; mirrors Rust
+    `CanonicalJoin`. Each subtree's internal split depth must exceed the split depth to each
+    neighbour, so it is a subtree of the canonical trie over all records."""
+
+    def __init__(self) -> None:
+        self.spine: List[Tuple[Tuple[bytes, int, int], int]] = []
+        self.right: Optional[Tuple[Tuple[bytes, int, int], bytes, Optional[int]]] = None
+
+    @staticmethod
+    def _join(left: Tuple[bytes, int, int], right: Tuple[bytes, int, int], d: int) -> Tuple[bytes, int, int]:
+        c, b = left[1] + right[1], left[2] + right[2]
+        h = _NULL_METER.h48(
+            TAG_NODE,
+            struct.pack("<H", d)
+            + pack_u48(left[1])
+            + pack_u48(left[2])
+            + pack_u48(right[1])
+            + pack_u48(right[2])
+            + left[0]
+            + right[0],
+            "none",
+        )
+        return h, c, b
+
+    def push(self, triple: Tuple[bytes, int, int], first: bytes, last: bytes) -> None:
+        internal = None if first == last else first_diff_bit(first, last)
+        if self.right is None:
+            self.right = (triple, last, internal)
+            return
+        node, prev_last, prev_internal = self.right
+        d = first_diff_bit(prev_last, first)
+        if d < 0:
+            raise RuntimeError("duplicate key across records subtrees")
+        if (prev_internal is not None and prev_internal <= d) or (internal is not None and internal <= d):
+            raise RuntimeError("records subtree is not canonical")
+        while self.spine and self.spine[-1][1] >= d:
+            left, ld = self.spine.pop()
+            if ld == d:
+                raise RuntimeError("records subtree is not canonical")
+            node = self._join(left, node, ld)
+        self.spine.append((node, d))
+        self.right = (triple, last, internal)
+
+    def finish(self) -> Optional[Tuple[bytes, int, int]]:
+        if self.right is None:
+            return None
+        node = self.right[0]
+        while self.spine:
+            left, ld = self.spine.pop()
+            node = self._join(left, node, ld)
+        return node
+
+
 def snapshot_sync(
     header_commitment: bytes,
     parent_blue_score: int,
@@ -2214,6 +2416,9 @@ def snapshot_sync(
 ) -> SnapshotStats:
     if epoch_width == 0:
         raise ValueError("epoch_width must be > 0")
+    # A server refuses records requests above these caps, so never ask for more.
+    count_cap = min(count_cap, MAX_RECORDS_PER_RESPONSE)
+    byte_cap = min(byte_cap, MAX_RECORD_BYTES_PER_RESPONSE)
     active_peers = list(peers)
     faulted = 0
     opening = None
@@ -2256,8 +2461,12 @@ def snapshot_sync(
     if base_c == 0:
         return SnapshotStats({}, base_bh, base_bs, 0, 0, 0, 196, 196, faulted)
 
+    max_edges = (1 << min(expand_levels, MAX_EXPAND_LEVELS)) - 1
+    # Last element is the leftmost unvisited entry (Spec Section 9.6 step 3).
     frontier: List[Tuple[bytes, int, int, int]] = [(base_h, base_c, base_b, -1)]
     recovered: Dict[bytes, bytes] = {}
+    last_seen_key: Optional[bytes] = None
+    joined = _CanonicalJoin()
     exp_rpcs = 0
     rec_rpcs = 0
     peak_frontier = 1
@@ -2276,81 +2485,43 @@ def snapshot_sync(
         while active_peers and not done:
             idx = rr % len(active_peers)
             peer = active_peers[idx]
+            recs = None
             try:
                 if need_expand:
                     exp_rpcs += 1
                     edges = peer.expand(h, expand_levels, count_cap, byte_cap)
-                    if not edges or len(edges) > (1 << expand_levels) - 1:
-                        raise ValueError("invalid expansion edge count")
-                    payload_bytes += len(edges) * 122
-                    local: Dict[bytes, Tuple[int, int, int]] = {h: (c, b, parent_d)}
-                    for ph, d, cL, bL, hL, cR, bR, hR in edges:
-                        if ph not in local:
-                            raise ValueError("unlinked expansion edge")
-                        exp_c, exp_b, pd = local.pop(ph)
-                        if not (0 <= d < 288) or d <= pd:
-                            raise ValueError("invalid split depth in expansion")
-                        if cL < 1 or cR < 1 or cL + cR != exp_c or bL + bR != exp_b:
-                            raise ValueError("expansion count/bytes mismatch")
-                        if hL == hR or hL in local or hR in local:
-                            raise ValueError("duplicate hash in expansion")
-                        calc = _NULL_METER.h48(
-                            TAG_NODE,
-                            struct.pack("<H", d)
-                            + pack_u48(cL)
-                            + pack_u48(bL)
-                            + pack_u48(cR)
-                            + pack_u48(bR)
-                            + hL
-                            + hR,
-                            "none",
-                        )
-                        if calc != ph:
-                            raise ValueError("expansion hash mismatch")
-                        local[hL] = (cL, bL, d)
-                        local[hR] = (cR, bR, d)
-                    if len(frontier) + len(local) > max_frontier_entries:
+                    ordered = _verify_expansion_ordered(h, c, b, parent_d, edges, max_edges)
+                    payload_bytes += len(edges) * EXPANSION_EDGE_WIRE_LEN
+                    if len(frontier) + len(ordered) > max_frontier_entries:
                         raise ValueError("expansion would exceed frontier cap")
-                    for ch_h, (ch_c, ch_b, ch_d) in local.items():
-                        frontier.append((ch_h, ch_c, ch_b, ch_d))
-                    peak_ram = max(peak_ram, len(frontier) * 60 + len(edges) * 122)
+                    frontier.extend(reversed(ordered))
+                    peak_ram = max(peak_ram, len(frontier) * 60 + len(edges) * EXPANSION_EDGE_WIRE_LEN)
                 else:
                     rec_rpcs += 1
                     recs = peer.get_records(h)
-                    if len(recs) != c:
-                        raise ValueError("record count mismatch")
-                    total_b = 0
-                    prev_k: Optional[bytes] = None
-                    leaves: List[Leaf] = []
-                    for k, e in recs:
-                        if len(k) != KEY_LEN:
-                            raise ValueError("bad key width")
-                        if prev_k is not None and k <= prev_k:
-                            raise ValueError("records not strictly sorted")
-                        prev_k = k
-                        total_b += len(e)
-                        lh = compute_leaf_hash(k, e, _NULL_METER, "none")
-                        leaves.append(make_leaf_from_hash(k, len(e), lh))
-                    if total_b != b:
-                        raise ValueError("record byte total mismatch")
-                    rebuilt = build_from_sorted_leaves(leaves, _NULL_METER, "none")
-                    if rebuilt is None or rebuilt.h != h:
-                        raise ValueError("rebuilt subtree hash mismatch")
-                    chunk_bytes = c * KEY_LEN + total_b
+                    _verify_records_chunk(recs, h, c, b, last_seen_key)
+                    chunk_bytes = c * KEY_LEN + b
                     payload_bytes += chunk_bytes
                     peak_ram = max(peak_ram, len(frontier) * 60 + chunk_bytes)
-                    for k, e in recs:
-                        if k in recovered:
-                            raise ValueError("duplicate key across chunks")
-                        recovered[k] = e
                 done = True
                 rr += 1
             except Exception:
                 active_peers.pop(idx)
                 faulted += 1
+                continue
+            if recs:
+                # A failure here means the committed tree itself is not canonical (no peer can
+                # change a verified subtree), so the sync stops.
+                joined.push((h, c, b), recs[0][0], recs[-1][0])
+                last_seen_key = recs[-1][0]
+                for k, e in recs:
+                    recovered[k] = e
 
         if not done:
             raise RuntimeError("all peers failed during snapshot sync")
+
+    if joined.finish() != (base_h, base_c, base_b):
+        raise RuntimeError("recovered records do not rebuild the opened base root")
 
     return SnapshotStats(
         recovered=recovered,
@@ -2362,6 +2533,150 @@ def snapshot_sync(
         peak_ram_bytes_est=peak_ram,
         payload_bytes=payload_bytes,
         faulted_peers=faulted,
+    )
+
+
+class _ScriptedSnapshotPeer:
+    """Test peer that serves a fixed opening, expansion batches and records responses."""
+
+    def __init__(self, opening: bytes, expand: Dict[bytes, list], records: Dict[bytes, list]) -> None:
+        self.opening, self.expand_map, self.records_map = opening, expand, records
+        self.requests: List[Tuple[str, bytes]] = []
+
+    def get_opening(self) -> bytes:
+        return self.opening
+
+    def expand(self, h: bytes, max_levels: int, count_cap: int, byte_cap: int) -> list:
+        self.requests.append(("expand", h))
+        return self.expand_map[h]
+
+    def get_records(self, h: bytes) -> List[Tuple[bytes, bytes]]:
+        self.requests.append(("records", h))
+        return self.records_map[h]
+
+
+def _forged_opening(root: TreeNode, base_bh: bytes) -> Tuple[bytes, bytes]:
+    """`(opening, header commitment)` for a base tree chosen by the caller (epoch 1, E = 1,000)."""
+    h, c, b = root.h, root.count, root.nbytes
+    dprev = dcurr = bytes(48)
+    base_id = compute_base_id_from_triple(h, c, b, _NULL_METER, "none")
+    anchor = compute_epoch_anchor(1, base_bh, 0, base_id, dprev, _NULL_METER, "none")
+    commit = compute_header_commitment(anchor, dcurr, _NULL_METER, "none")
+    opening = h + pack_u48(c) + pack_u48(b) + base_bh + struct.pack("<Q", 0) + dprev + dcurr
+    return opening, commit
+
+
+def _edge(n: Node) -> Tuple[bytes, int, int, int, bytes, int, int, bytes]:
+    return (n.h, n.d, n.left.count, n.left.nbytes, n.left.h, n.right.count, n.right.nbytes, n.right.h)
+
+
+def _snapshot_sync_self_test() -> None:
+    """Server caps, leftmost-first order, cross-response key order, re-expansion and the final
+    canonical-root check, against honest and forged trees."""
+    bh = bytes([0x5A]) * 32
+    utxos: Dict[bytes, bytes] = {}
+    for i in range(5_000):
+        txid = hashlib.blake2b(struct.pack("<I", i), digest_size=32).digest()
+        utxos[make_key(txid, i % 3)] = encode_entry(1 + i, 10, False, 0, b"\x51" * 34)
+    st = EPMTState.from_genesis(
+        utxos, bh, 1_000, epoch_width=1_000, ghostdag_k=124, finality_depth=KASPA_FINALITY_DEPTH_10BPS
+    )
+    peer = HonestSnapshotPeer(st, utxos)
+    try:
+        peer.get_records(st.base_tree.h)
+        raise AssertionError("records response above the cap was served")
+    except ValueError:
+        pass
+    k0 = min(utxos)
+    leaf0 = make_leaf_from_hash(k0, len(utxos[k0]), compute_leaf_hash(k0, utxos[k0], _NULL_METER, "none"))
+    assert peer.get_records(leaf0.h) == [(k0, utxos[k0])]
+    for cc in (64, 10**9):
+        got = snapshot_sync(st.utxo_commitment, 1_000, 1_000, [peer], count_cap=cc, byte_cap=10**9,
+                            expected_base_block_hash=bh)
+        assert got.recovered == utxos
+
+    # Leftmost first: records requests arrive in ascending key order.
+    small = dict(sorted(utxos.items())[:300])
+    sst = EPMTState.from_genesis(
+        small, bh, 1_000, epoch_width=1_000, ghostdag_k=124, finality_depth=KASPA_FINALITY_DEPTH_10BPS
+    )
+    hp = HonestSnapshotPeer(sst, small)
+    exp_map = {h: hp.expand(h, 2, 8, 10**9) for h, n in hp.by_hash.items() if isinstance(n, Node)}
+    rec_map = {h: [(k, small[k]) for k, _ in hp.get_records(h)] for h in hp.by_hash}
+    sp = _ScriptedSnapshotPeer(hp.get_opening(), exp_map, rec_map)
+    got = snapshot_sync(sst.utxo_commitment, 1_000, 1_000, [sp], count_cap=8, expand_levels=2)
+    assert got.recovered == small
+    firsts = [rec_map[h][0][0] for kind, h in sp.requests if kind == "records"]
+    assert firsts == sorted(firsts)
+    # Payload accounting counts the 196-byte opening, 170 bytes per expansion edge (Section 9.5)
+    # and, per records response, a key and the entry bytes for each record, as Rust does.
+    edges_served = sum(len(exp_map[h]) for kind, h in sp.requests if kind == "expand")
+    records_served = sum(
+        KEY_LEN * len(rec_map[h]) + sum(len(e) for _, e in rec_map[h])
+        for kind, h in sp.requests if kind == "records"
+    )
+    assert edges_served > 0
+    assert got.payload_bytes == 196 + 170 * edges_served + records_served, got.payload_bytes
+
+    def leaf(first: int, val: int) -> Leaf:
+        k = make_key(bytes([first]) + bytes(31), 0)
+        e = encode_entry(val, 1, False, 0, b"\x51")
+        return make_leaf_from_hash(k, len(e), compute_leaf_hash(k, e, _NULL_METER, "none"))
+
+    def entry_of(lf: Leaf) -> bytes:
+        return encode_entry(int.from_bytes(lf.key[:1], "big") + 1, 1, False, 0, b"\x51")
+
+    def forged_sync(root: Node, expand: Dict[bytes, list], leaves: Sequence[Leaf]) -> None:
+        opening, commit = _forged_opening(root, bh)
+        records = {lf.h: [(lf.key, entry_of(lf))] for lf in leaves}
+        snapshot_sync(commit, 1_000, 1_000, [_ScriptedSnapshotPeer(opening, expand, records)],
+                      count_cap=1, expand_levels=4, expected_base_block_hash=bh)
+
+    # Descending keys across responses, and a d = 0 split whose keys all have bit 0 = 0.
+    for left_first, right_first in ((0x80, 0x00), (0x10, 0x20)):
+        a, b2 = leaf(left_first, left_first + 1), leaf(right_first, right_first + 1)
+        root = make_node(0, a, b2, _NULL_METER, "none")
+        try:
+            forged_sync(root, {root.h: [_edge(root)]}, [a, b2])
+            raise AssertionError("forged tree accepted")
+        except RuntimeError:
+            pass
+
+    # A batch that expands an already expanded child again: [R:(L,X)], [L:(A,B)], [X:(L,Y)].
+    la, lb, ly = leaf(0x01, 2), leaf(0x02, 3), leaf(0x03, 4)
+    node_l = make_node(5, la, lb, _NULL_METER, "none")
+    node_x = make_node(3, node_l, ly, _NULL_METER, "none")
+    node_r = make_node(0, node_l, node_x, _NULL_METER, "none")
+    sp = _ScriptedSnapshotPeer(
+        _forged_opening(node_r, bh)[0],
+        {node_r.h: [_edge(node_r), _edge(node_l), _edge(node_x)]},
+        {lf.h: [(lf.key, entry_of(lf))] for lf in (la, lb, ly)},
+    )
+    try:
+        snapshot_sync(_forged_opening(node_r, bh)[1], 1_000, 1_000, [sp], count_cap=1,
+                      expand_levels=4, expected_base_block_hash=bh)
+        raise AssertionError("re-expanded child accepted")
+    except RuntimeError:
+        pass
+    assert sp.requests == [("expand", node_r.h)]
+
+    # A records chunk with an entry that fails the Section 4.2 check is refused before hashing,
+    # even when the chunk's subtree hash is right for those records.
+    good = encode_entry(5, 1, False, 0, b"\x51")
+    bad_version = b"\x02" + good[1:]
+    reserved = good[:1] + bytes([good[1] | 0x80]) + good[2:]
+    short_cov = good[:1] + bytes([good[1] | 0x02]) + good[2:30]
+    for bad in (bad_version, reserved, short_cov, b"\x01" * 5, b""):
+        recs = [(b"\x01" * KEY_LEN, good), (b"\x02" * KEY_LEN, bad)]
+        leaves = [make_leaf_from_hash(k, len(e), compute_leaf_hash(k, e, _NULL_METER, "none")) for k, e in recs]
+        root = build_from_sorted_leaves(leaves, _NULL_METER, "none")
+        try:
+            _verify_records_chunk(recs, root.h, 2, sum(len(e) for _, e in recs), None)
+            raise AssertionError("invalid entry accepted in a records chunk")
+        except ValueError as exc:
+            assert "hash mismatch" not in str(exc), exc
+    _verify_records_chunk(
+        recs[:1], build_from_sorted_leaves(leaves[:1], _NULL_METER, "none").h, 1, len(good), None
     )
 
 
@@ -2406,7 +2721,12 @@ def test_vector_payload() -> Dict[str, Any]:
     genesis[k_hashed_89] = e_hashed_89
 
     state = EPMTState.from_genesis(
-        genesis, genesis_bh, blue_score=0, epoch_width=epoch_width, ghostdag_k=ghostdag_k
+        genesis,
+        genesis_bh,
+        blue_score=0,
+        epoch_width=epoch_width,
+        ghostdag_k=ghostdag_k,
+        finality_depth=KASPA_FINALITY_DEPTH_10BPS,
     )
 
     live = dict(genesis)
@@ -2524,7 +2844,12 @@ def test_vector_payload() -> Dict[str, Any]:
 
     empty_bh = hashlib.blake2b(b"empty-v2.4", digest_size=32).digest()
     empty_state = EPMTState.from_genesis(
-        {}, empty_bh, blue_score=0, epoch_width=epoch_width, ghostdag_k=ghostdag_k
+        {},
+        empty_bh,
+        blue_score=0,
+        epoch_width=epoch_width,
+        ghostdag_k=ghostdag_k,
+        finality_depth=KASPA_FINALITY_DEPTH_10BPS,
     )
     empty_proof = generate_proof(empty_state, absent_inline_k, {})
     empty_batch_proof = generate_batch_proof(empty_state, [absent_inline_k, absent_hashed_k], {})
@@ -2543,7 +2868,7 @@ def test_vector_payload() -> Dict[str, Any]:
         "genesis_blue_score": 0,
         "genesis_utxos": [[k.hex(), e.hex()] for k, e in sorted(genesis.items())],
         "genesis_commitment": EPMTState.from_genesis(
-            genesis, genesis_bh, 0, epoch_width, ghostdag_k
+            genesis, genesis_bh, 0, epoch_width, ghostdag_k, KASPA_FINALITY_DEPTH_10BPS
         ).utxo_commitment.hex(),
         "empty_block_hash": empty_bh.hex(),
         "empty_commitment": empty_state.utxo_commitment.hex(),
@@ -2906,7 +3231,9 @@ def _run_self_tests() -> None:
     live_12 = dict(rand_utxo(0) for _ in range(50))
     all_e_12 = dict(live_12)
     gen_bh_12 = hashlib.blake2b(b"gen-v23-restored", digest_size=32).digest()
-    st_12 = EPMTState.from_genesis(live_12, gen_bh_12, 0, epoch_width=20, ghostdag_k=4)
+    st_12 = EPMTState.from_genesis(
+        live_12, gen_bh_12, 0, epoch_width=20, ghostdag_k=4, finality_depth=KASPA_FINALITY_DEPTH_10BPS
+    )
     spent_keys = []
     added_keys = []
     for bs in range(1, 13):
@@ -2962,7 +3289,9 @@ def _run_self_tests() -> None:
 
     burst_init = dict(rand_burst_utxo(0) for _ in range(5_000))
     gen_bh = hashlib.blake2b(b"burst-gen", digest_size=32).digest()
-    st_burst = EPMTState.from_genesis(burst_init, gen_bh, 0, epoch_width=1_000, ghostdag_k=124)
+    st_burst = EPMTState.from_genesis(
+        burst_init, gen_bh, 0, epoch_width=1_000, ghostdag_k=124, finality_depth=KASPA_FINALITY_DEPTH_10BPS
+    )
     burst_rems = list(burst_init.keys())
     burst_adds = [rand_burst_utxo(1) for _ in range(5_000)]
     burst_lookup = dict(burst_adds)
@@ -2975,7 +3304,9 @@ def _run_self_tests() -> None:
     assert verify_delta_event_proof(st_burst.utxo_commitment, 1, 1_000, burst_adds[2500][0], p_add_burst)[4] == burst_adds[2500][1]
 
     # 6. Measure 50-key BatchProof compression vs 50 single-key proofs on 5,000-coin tree
-    base_state = EPMTState.from_genesis(burst_init, gen_bh, 0, epoch_width=1_000, ghostdag_k=124)
+    base_state = EPMTState.from_genesis(
+        burst_init, gen_bh, 0, epoch_width=1_000, ghostdag_k=124, finality_depth=KASPA_FINALITY_DEPTH_10BPS
+    )
     sample_50 = sorted(
         rng_burst.sample(list(burst_init.keys()), 25)
         + [make_key(rng_burst.randbytes(32), 0) for _ in range(25)]
@@ -3023,6 +3354,7 @@ def _run_self_tests() -> None:
         expected_base_block_hash=gen_bh,
     )
     assert snap_stats.recovered == burst_init
+    _snapshot_sync_self_test()
 
     # 8. Consensus epoch schedule: single(E) == b // E, constructor rejections, and the
     #    two-segment vector chain (schedule accepts cross-width proofs, scalar widths reject).
@@ -3043,6 +3375,7 @@ def _run_self_tests() -> None:
         ([SegmentParams(0, 5, 2, 40), SegmentParams(22, 8, 2, 40)], "not aligned"),
         ([SegmentParams(0, 5, 2, 40), SegmentParams(20, 8, 7, 40)], "must be > ghostdag_k + 1"),
         ([SegmentParams(0, 8, 6, 40), SegmentParams(24, 5, 2, 40)], "previous ghostdag_k"),
+        ([SegmentParams(0, 5, 2, 40), SegmentParams(20, 8, 6, 40)], "previous epoch_width 5"),
     ]
     bad_segments = [
         ([EpochSegment(0, 0, 0)], "epoch_width is 0"),
@@ -3134,6 +3467,199 @@ def _run_self_tests() -> None:
             raise AssertionError(f"carried_parent_blue_scores{bad} must raise")
     lag_vec = lag_vector_payload()
     assert sum(len(c["candidate_parent_blue_scores"]) == 2 for c in lag_vec["carriers"]) == 6
+
+    # Batch proof parser resources: a crafted proof that routes every key of one transaction
+    # through 276 levels must not cost keys x depth memory, and a 288-level proof must not
+    # need deep recursion.
+    def _chain_batch_proof(ks: List[bytes], chain: int) -> bytes:
+        stub = b"\x03" + pack_u48(1) + pack_u48(0) + b"\x5a" * 48
+        out = bytearray(148) + b"\x01"
+        stubs_after = 0
+        for d in range(chain):
+            out += b"\x00" + struct.pack("<H", d)
+            if get_bit(ks[0], d) == 0:
+                stubs_after += 1
+            else:
+                out += stub
+
+        def sub(part: List[bytes], from_d: int) -> None:
+            nonlocal out
+            if len(part) == 1:
+                ent = encode_entry(1, 0, False, 0, b"")
+                out += b"\x01" + struct.pack("<II", 0, len(ent)) + ent
+                return
+            d = next(d for d in range(from_d, 288) if get_bit(part[0], d) != get_bit(part[-1], d))
+            split = next(i for i, k in enumerate(part) if get_bit(k, d) == 1)
+            out += b"\x00" + struct.pack("<H", d)
+            sub(part[:split], d + 1)
+            sub(part[split:], d + 1)
+
+        sub(ks, chain)
+        out += stub * stubs_after
+        return bytes(out)
+
+    import sys
+    import tracemalloc
+
+    tx_keys = [make_key(b"\xa7" * 32, i) for i in range(4096)]
+    crafted = _chain_batch_proof(tx_keys, 276)
+    tracemalloc.start()
+    try:
+        verify_batch_proof(b"\x00" * 32, 1_000, 1_000, tx_keys, crafted)
+    except ValueError as e:
+        assert "totals mismatch" in str(e), e
+    else:
+        raise AssertionError("crafted batch proof must be rejected")
+    _, crafted_peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert crafted_peak < 2 << 20, crafted_peak
+    deep = _chain_batch_proof(tx_keys[:2], 287)
+    old_limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(100)
+    try:
+        verify_batch_proof(b"\x00" * 32, 1_000, 1_000, tx_keys[:2], deep)
+    except ValueError as e:
+        assert "totals mismatch" in str(e), e
+    else:
+        raise AssertionError("deep batch proof must be rejected")
+    finally:
+        sys.setrecursionlimit(old_limit)
+
+    # Entry validity (Section 4.2) on every commit and proof path, MAX_DIFF_PAGES on block
+    # intake, epoch regression, and a required ghostdag_k.
+    import dataclasses
+
+    nm = _NULL_METER
+    ok_entry = encode_entry(5, 1, False, 0, b"\x51" * 34)
+    bad_version = b"\x02" + ok_entry[1:]
+    bad_flags = ok_entry[:1] + b"\x80" + ok_entry[2:]
+    short_cov = encode_entry(5, 1, False, 0, b"\x51" * 31)
+    short_cov = short_cov[:1] + b"\x02" + short_cov[2:]
+    bad_entries = [b"", b"\xff\xff", ok_entry[:19], bad_version, bad_flags, short_cov]
+    validate_entry(ok_entry)
+    validate_entry(encode_entry(5, 1, True, 0, b"", covenant_id=b"\x77" * 32))
+    ev_key = make_key(b"\x11" * 32, 3)
+    ev_e, ev_pbs = 10, 25
+
+    def _base_hdr(h: bytes, c: int, b: int) -> Tuple[bytes, bytes]:
+        bbh, bbs, prev_t, curr_t = b"\x22" * 32, 20, b"\x33" * 48, b"\x44" * 48
+        base_id = compute_base_id_from_triple(h, c, b, nm, "none")
+        anchor = compute_epoch_anchor(ev_pbs // ev_e, bbh, bbs, base_id, prev_t, nm, "none")
+        hdr = pack_u48(c) + pack_u48(b) + bbh + struct.pack("<Q", bbs) + prev_t + curr_t
+        return hdr, compute_header_commitment(anchor, curr_t, nm, "none")
+
+    def _ev_proofs(ent: bytes) -> List[Tuple[str, bytes, bytes]]:
+        lh = compute_leaf_hash(ev_key, ent, nm, "none")
+        hdr, commit = _base_hdr(lh, 1, len(ent))
+        single = hdr + b"\x01" + struct.pack("<I", len(ent)) + ent + struct.pack("<H", 0)
+        batch = hdr + b"\x01\x01" + struct.pack("<II", 0, len(ent)) + ent
+        page = encode_add_page([(ev_key, len(ent), lh)])
+        droot = nm.h48(TAG_DROOT, struct.pack("<II", 0, 1) + nm.h48(TAG_DPAGE, page, "none"), "none")
+        bh, bbs, anchor = b"\x66" * 32, ev_pbs - 1, b"\x55" * 48
+        mmr_root = hash_mmr_root(1, [hash_mmr_leaf(0, bh, bbs, droot, nm, "none")], nm, "none")
+        delta = (
+            b"\x01" + anchor + struct.pack("<QQ", 1, 0) + bh + struct.pack("<Q", bbs) + b"\x01"
+            + struct.pack("<III", 0, 1, 0) + b"\x00" + struct.pack("<I", len(page)) + page + ent
+        )
+        delta_commit = compute_header_commitment(anchor, mmr_root, nm, "none")
+        return [("single", commit, single), ("batch", commit, batch), ("delta", delta_commit, delta)]
+
+    def _ev_verify(kind: str, commit: bytes, proof: bytes) -> Optional[bytes]:
+        if kind == "single":
+            return verify_proof(commit, ev_pbs, ev_e, ev_key, proof)[1]
+        if kind == "batch":
+            return verify_batch_proof(commit, ev_pbs, ev_e, [ev_key], proof)[0][0]
+        return verify_delta_event_proof(commit, ev_pbs, ev_e, ev_key, proof)[4]
+
+    for kind, commit, proof in _ev_proofs(ok_entry):
+        assert _ev_verify(kind, commit, proof) == ok_entry, kind
+    ev_state = EPMTState.from_genesis(
+        {make_key(b"\x10" * 32, 0): ok_entry}, b"\x07" * 32, 5, 10, 3, KASPA_FINALITY_DEPTH_10BPS
+    )
+    for bad in bad_entries:
+        for fn in (decode_entry, validate_entry):
+            try:
+                fn(bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"{fn.__name__} accepted {bad.hex()}")
+        for kind, commit, proof in _ev_proofs(bad):
+            try:
+                _ev_verify(kind, commit, proof)
+            except ValueError as e:
+                assert "entry" in str(e) or "covenant" in str(e), (kind, e)
+            else:
+                raise AssertionError(f"{kind} proof returned invalid entry {bad.hex()}")
+        try:
+            ev_state.advance_block(
+                b"\x08" * 32, 6, [], [(make_key(b"\x20" * 32, 0), ok_entry), (make_key(b"\x20" * 32, 1), bad)]
+            )
+        except ValueError as e:
+            assert "entry" in str(e) or "covenant" in str(e), e
+        else:
+            raise AssertionError(f"block with invalid entry {bad.hex()} accepted")
+    old_max_pages = MAX_DIFF_PAGES
+    globals()["MAX_DIFF_PAGES"] = 2
+    try:
+        page_rems = [make_key(i.to_bytes(32, "big"), 0) for i in range(2 * PAGE_SIZE + 1)]
+        assert hash_block_diff(page_rems[:-1], [], nm)[0] is not None
+        try:
+            hash_block_diff(page_rems, [], nm)
+        except ValueError as e:
+            assert "MAX_DIFF_PAGES" in str(e), e
+        else:
+            raise AssertionError("diff above MAX_DIFF_PAGES accepted")
+    finally:
+        globals()["MAX_DIFF_PAGES"] = old_max_pages
+    regress = dataclasses.replace(
+        ev_state, schedule=EpochSchedule([EpochSegment(0, 0, 5), EpochSegment(10, 0, 5)])
+    )
+    regress = regress.advance_block(b"\x08" * 32, 9, [], [])
+    try:
+        regress.advance_block(b"\x09" * 32, 10, [], [])
+    except ValueError as e:
+        assert "epoch regressed" in str(e), e
+    else:
+        raise AssertionError("epoch regression accepted")
+    try:
+        EPMTState.from_genesis({}, b"\x07" * 32, 0, 10)  # type: ignore[call-arg]
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("from_genesis without ghostdag_k accepted")
+    # finality_depth is a required parameter, as in Rust: nothing falls back to a default.
+    try:
+        EPMTState.from_genesis({}, b"\x07" * 32, 0, 10, 3)  # type: ignore[call-arg]
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("from_genesis without finality_depth accepted")
+    # Every initial-set entry must satisfy the Section 4.2 validity rules, as block entries do.
+    good_g = encode_entry(1, 1, False, 0, b"\x51" * 34)
+    bad_cov = bytearray(encode_entry(1, 1, False, 0, b"\x51" * 31))
+    bad_cov[1] |= 0x02
+    bad_rsv = bytearray(good_g)
+    bad_rsv[1] |= 0x80
+    bad_ver = bytearray(good_g)
+    bad_ver[0] = 0x02
+    for bad in (b"", b"\xff\xff", bytes(bad_ver), bytes(bad_rsv), bytes(bad_cov)):
+        for ctor in (
+            lambda g: EPMTState.from_genesis(g, b"\x07" * 32, 0, 10, 3, 4320),
+            lambda g: build_pmt_from_dict(g),
+        ):
+            try:
+                ctor({make_key(b"\x01" * 32, 0): good_g, make_key(b"\x02" * 32, 0): bad})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("genesis accepted an invalid entry")
+    try:
+        validate_epoch_width(10, 3)  # type: ignore[call-arg]
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("validate_epoch_width without finality_depth accepted")
 
     saving_pct = (1.0 - len(batch_50) / single_total) * 100.0
     print(

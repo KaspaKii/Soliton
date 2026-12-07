@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,7 +18,7 @@ use rand::{Rng, RngCore, SeedableRng};
 
 #[derive(Parser, Debug)]
 #[command(name = "kaspa-epmt-bench")]
-#[command(about = "Standalone E-PMT v0.9.9 (spec v2.4, Async HybridEpmtEngine + Streaming IBD + Cold Reopen) benchmark")]
+#[command(about = "Standalone E-PMT v0.9.10 (spec v2.4, Async HybridEpmtEngine + Streaming IBD + Cold Reopen) benchmark")]
 struct Args {
     #[arg(long, default_value_t = 100_000)]
     coins: usize,

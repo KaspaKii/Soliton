@@ -41,6 +41,8 @@ pub enum EpmtError {
     EpochJumpExceeded { parent_epoch: u64, child_epoch: u64 },
     #[error("malformed UTXO entry: {0}")]
     InvalidEntry(&'static str),
+    #[error("block diff has {pages} pages, above MAX_DIFF_PAGES ({max})")]
+    DiffTooManyPages { pages: usize, max: usize },
     #[error("malformed proof: {0}")]
     InvalidProof(&'static str),
     #[error("snapshot error: {0}")]
@@ -73,6 +75,22 @@ pub enum EpmtError {
     FoldPanicked(String),
     #[error("invalid epoch schedule: {0}")]
     Schedule(kaspa_epmt_verify::ScheduleError),
+    /// A block's diff does not apply to the live set (it removes an absent key, adds a live
+    /// key, or re-creates a key spent earlier in its epoch window). Found when that window is
+    /// folded, which names the first such block.
+    #[error(
+        "block {} at blue score {blue_score} has an invalid diff: {reason}",
+        hex32(block_hash)
+    )]
+    InvalidBlockDiff {
+        block_hash: [u8; 32],
+        blue_score: u64,
+        reason: Box<EpmtError>,
+    },
+}
+
+fn hex32(h: &[u8; 32]) -> String {
+    h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub type Result<T> = std::result::Result<T, EpmtError>;

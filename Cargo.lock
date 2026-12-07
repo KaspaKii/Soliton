@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "kaspa-epmt"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "blake2b_simd",
  "hex",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "kaspa-epmt-bench"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "blake2b_simd",
  "clap",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "kaspa-epmt-sidecar"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "axum",
  "blake2b_simd",
@@ -541,13 +541,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "kaspa-epmt-verify"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "blake2b_simd",
  "hex",

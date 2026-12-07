@@ -6,7 +6,13 @@
 //! Output is bit-identical to `blake2b_simd` (checked by the tests at the end of `hash.rs`).
 //!
 //! Used only when the CPU reports the SHA3 extension at run time and the environment variable
-//! `EPMT_PORTABLE_BLAKE2B` is unset. The `unsafe` blocks below are reached only after that check.
+//! `EPMT_PORTABLE_BLAKE2B` is not `1`, `true` or `yes` (any case). The variable is read once, at
+//! the first batched hash of the process. The `unsafe` blocks below are reached only after that
+//! check.
+//!
+//! Little-endian only: `load_m` reinterprets 16 loaded bytes as two native-endian `u64` words,
+//! and BLAKE2b message words are little-endian. `hash.rs` compiles this module only for
+//! `target_endian = "little"`; big-endian aarch64 takes the portable path.
 
 use core::arch::aarch64::*;
 use std::sync::OnceLock;
@@ -26,7 +32,7 @@ const IV: [u64; 8] = [
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("EPMT_PORTABLE_BLAKE2B").is_none()
+        !super::portable_switch_forces(std::env::var_os(super::PORTABLE_SWITCH).as_deref())
             && std::arch::is_aarch64_feature_detected!("sha3")
     })
 }

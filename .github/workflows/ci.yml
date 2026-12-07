@@ -71,3 +71,28 @@ jobs:
         run: (cd crates/kaspa-epmt-conformance && cargo test)
       - name: Test virtual-processor shadow hook
         run: (cd integrations/rusty-kaspa-shadow/kaspa-epmt-virtual-hook && cargo test --no-default-features)
+
+  aarch64-blake2b:
+    name: "aarch64: NEON and portable BLAKE2b paths (${{ matrix.os }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Report CPU SHA3 support (Linux)
+        if: runner.os == 'Linux'
+        run: grep -m1 -ow sha3 /proc/cpuinfo || echo "CPU reports no SHA3, so the NEON path cannot run on this runner"
+      - name: Workspace tests, default path (NEON when the CPU has SHA3)
+        run: |
+          cargo test -p kaspa-epmt --lib hash::tests::blake2b_backend_follows_switch_and_cpu -- --nocapture
+          cargo test --workspace
+      - name: Workspace tests, portable path forced
+        env:
+          EPMT_PORTABLE_BLAKE2B: "1"
+        run: |
+          cargo test -p kaspa-epmt --lib hash::tests::blake2b_backend_follows_switch_and_cpu -- --nocapture
+          cargo test --workspace

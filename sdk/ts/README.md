@@ -20,6 +20,12 @@ const res = verifyCarriedProof(wasm, {
 console.log(res.isMember, res.entryHex, res.matchedParentBlueScore);
 ```
 
+## Opening checks and input rules
+
+- `verifyCarriedOpening` requires `expectedBaseBlockHash` (Spec Section 9.6 step 1) and throws if it is missing; it is the pruning point a sync expects.
+- `hexToBytes` accepts only lowercase hex of even length, with an optional `0x` prefix, and throws on anything else.
+- `makeOutpointKey(txidHex, index)` requires a txid of exactly 64 lowercase hex characters and an integer `index` (number or bigint) in [0, 2^32 - 1].
+
 ## Run Node.js Tests
 
 ```bash

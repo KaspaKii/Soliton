@@ -1,28 +1,42 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::{Parser, ValueEnum};
+use kaspa_epmt::snapshot::{
+    records_response_allowed, MAX_RECORDS_PER_RESPONSE, MAX_RECORD_BYTES_PER_RESPONSE,
+};
 use kaspa_epmt::{
-    encode_entry, generate_batch_proof, generate_delta_event_proof, generate_proof, make_key,
+    encode_entry, generate_batch_proof, generate_proof, make_key,
     net_delta_log, verify_batch_proof, verify_delta_event_proof, verify_proof, DeltaEpochSlot,
-    DeltaEventKind, DeltaEventOutcome, EpmtState, EpochCoordinator, Hash32, HonestSnapshotPeer,
-    Key, ProofOutcome, SnapshotPeer, VerifiedBatchProof, VerifiedDeltaEvent, VerifiedProof,
-    DEFAULT_EPOCH_WIDTH, DEFAULT_GHOSTDAG_K, KASPA_FINALITY_DEPTH_10BPS,
+    DeltaEventKind, DeltaEventOutcome, DeltaWindowIndex, EpmtState, EpochCoordinator, Hash32,
+    HonestSnapshotPeer, Key, ProofOutcome, SnapshotPeer, VerifiedBatchProof, VerifiedDeltaEvent,
+    VerifiedProof, DEFAULT_EPOCH_WIDTH, DEFAULT_GHOSTDAG_K, KASPA_FINALITY_DEPTH_10BPS,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{info, warn};
 
 const COORDINATOR_WINDOW: usize = 2048;
+
+/// Largest `/v1/verify-batch` request body accepted (computed, not measured). An honest request
+/// for `MAX_BATCH_KEYS` (4,096) keys over a set of up to 2^40 coins: below the levels its keys
+/// share, each key's own path has at most 40 levels of 64 bytes (a 3-byte node and a 61-byte
+/// stub), a 9-byte terminal header and an entry of up to 1,024 bytes, plus 3 bytes for its share
+/// of the shared nodes: 3,596 bytes per key, 14.73 MB of proof, 29.46 MB as hex. With 75 bytes
+/// of JSON per key for the key list and the fixed fields, about 29.8 MB; rounded up to 32 MiB.
+const VERIFY_BATCH_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Kaspa network selector. Default JSON-wRPC ports follow rusty-kaspa `kaspad/src/args.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -98,6 +112,16 @@ struct Args {
     sim_block_ms: u64,
     #[arg(long, default_value_t = 5_000)]
     sim_coins: usize,
+    /// Most requests served at once on the public routes; further requests get HTTP 503
+    #[arg(long, default_value_t = 64)]
+    max_concurrent_requests: usize,
+    /// Most CPU-bound handlers (proofs, verification, snapshot records) running at once
+    /// (0 = the number of CPUs)
+    #[arg(long, default_value_t = 0)]
+    max_concurrent_work: usize,
+    /// Wall-clock limit in seconds for one request on the public routes (HTTP 503 when exceeded)
+    #[arg(long, default_value_t = 30)]
+    request_timeout_secs: u64,
 }
 
 #[derive(Clone)]
@@ -137,6 +161,90 @@ fn collect_raw_diffs(tail: Option<&Arc<RawDiffNode>>) -> Vec<&RawBlockDiff> {
     }
     chain.reverse();
     chain
+}
+
+/// Latest addition of each key over one raw-diff window, kept across requests. Moving to a tail
+/// that extends the current one indexes only the new blocks; any other tail rebuilds.
+#[derive(Default)]
+struct RawWindowIndex {
+    tail: Option<Arc<RawDiffNode>>,
+    nodes: Vec<Arc<RawDiffNode>>,
+    additions: HashMap<Key, (u32, u32)>,
+}
+
+impl RawWindowIndex {
+    fn is_at(&self, tail: Option<&Arc<RawDiffNode>>) -> bool {
+        match (&self.tail, tail) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn sync(&mut self, tail: Option<&Arc<RawDiffNode>>) {
+        if self.is_at(tail) {
+            return;
+        }
+        let mut fresh: Vec<Arc<RawDiffNode>> = Vec::new();
+        let mut cur = tail.cloned();
+        let mut found = self.tail.is_none();
+        while let Some(n) = cur {
+            if matches!(&self.tail, Some(t) if Arc::ptr_eq(t, &n)) {
+                found = true;
+                break;
+            }
+            cur = n.parent.clone();
+            fresh.push(n);
+        }
+        if !found {
+            *self = Self::default();
+        }
+        for n in fresh.into_iter().rev() {
+            let idx = self.nodes.len() as u32;
+            // Later blocks win; within a block the last listed addition wins.
+            for (j, (k, _)) in n.diff.additions.iter().enumerate() {
+                self.additions.insert(*k, (idx, j as u32));
+            }
+            self.nodes.push(n);
+        }
+        self.tail = tail.cloned();
+    }
+
+    fn latest(&self, key: &Key) -> Option<&Vec<u8>> {
+        let &(n, j) = self.additions.get(key)?;
+        Some(&self.nodes[n as usize].diff.additions[j as usize].1)
+    }
+}
+
+/// Per-process cache behind `/v1/delta-proof`: one proof index and one raw-diff index for each
+/// delta window of the branch last served. Requests at the same or a later tip of that branch
+/// reuse it, so a request costs O(log window) plus the new blocks since the previous request.
+#[derive(Default)]
+struct DeltaCache {
+    curr: DeltaWindowIndex,
+    prev: DeltaWindowIndex,
+    raw_curr: RawWindowIndex,
+    raw_prev: RawWindowIndex,
+}
+
+impl DeltaCache {
+    fn sync(&mut self, state: &EpmtState, branch: &BranchData) {
+        // At an epoch boundary the closed window becomes DeltaPrev: hand its index over.
+        if !self.prev.is_at(state.delta_prev_log.as_ref())
+            && self.curr.is_at(state.delta_prev_log.as_ref())
+        {
+            std::mem::swap(&mut self.prev, &mut self.curr);
+        }
+        if !self.raw_prev.is_at(branch.delta_prev_raw.as_ref())
+            && self.raw_curr.is_at(branch.delta_prev_raw.as_ref())
+        {
+            std::mem::swap(&mut self.raw_prev, &mut self.raw_curr);
+        }
+        self.prev.sync(state.delta_prev_log.as_ref());
+        self.curr.sync(state.delta_curr_log.as_ref());
+        self.raw_prev.sync(branch.delta_prev_raw.as_ref());
+        self.raw_curr.sync(branch.delta_curr_raw.as_ref());
+    }
 }
 
 /// Per-branch snapshot and raw-diff state so reorgs never desync `HonestSnapshotPeer` or Addition proofs.
@@ -262,6 +370,61 @@ struct AppState {
     ingest_lock: Arc<Mutex<()>>,
     ingest_enabled: bool,
     ingest_secret: Option<Arc<str>>,
+    /// Permits for CPU-bound work. A permit moves into the blocking task, so work abandoned by a
+    /// timed-out request still counts until it finishes.
+    work_limit: Arc<Semaphore>,
+    delta_cache: Arc<std::sync::Mutex<DeltaCache>>,
+}
+
+type HandlerError = (StatusCode, String);
+
+/// Runs `f` on the blocking pool once a work permit is free.
+async fn run_blocking<T, F>(app: &AppState, f: F) -> Result<T, HandlerError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = Arc::clone(&app.work_limit)
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server shutting down".to_string(),
+            )
+        })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("worker failed: {e}"),
+        )
+    })
+}
+
+/// Concurrency and time limits for the public routes.
+#[derive(Clone)]
+struct RequestLimits {
+    in_flight: Arc<Semaphore>,
+    timeout: Duration,
+}
+
+async fn limit_requests(State(lim): State<RequestLimits>, req: Request, next: Next) -> Response {
+    let Ok(_permit) = Arc::clone(&lim.in_flight).try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many concurrent requests",
+        )
+            .into_response();
+    };
+    match tokio::time::timeout(lim.timeout, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "request timed out").into_response(),
+    }
 }
 
 #[derive(Serialize)]
@@ -378,7 +541,7 @@ async fn get_status(State(app): State<AppState>) -> Json<StatusResponse> {
     let g = app.shared.read().await;
     let (base_root, base_count, base_bytes) = g.state.base_triple();
     Json(StatusResponse {
-        version: "0.9.9",
+        version: "0.9.10",
         spec_version: "2.4",
         mode: g.mode_label,
         epoch_width: g.state.epoch_width,
@@ -460,30 +623,40 @@ async fn get_proof(
     txid.copy_from_slice(&tx_bytes);
     let key = make_key(&txid, index);
 
-    let g = app.shared.read().await;
-    let proof = generate_proof(&g.state, &key, &g.active_branch.base_utxos)
+    let (state, branch, blue_score) = {
+        let g = app.shared.read().await;
+        (
+            Arc::clone(&g.state),
+            Arc::clone(&g.active_branch),
+            g.blue_score,
+        )
+    };
+    run_blocking(&app, move || {
+        let proof = generate_proof(&state, &key, &branch.base_utxos)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let verified = verify_proof(
+            &state.utxo_commitment,
+            blue_score,
+            state.epoch_width,
+            &key,
+            &proof,
+        )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let verified = verify_proof(
-        &g.state.utxo_commitment,
-        g.blue_score,
-        g.state.epoch_width,
-        &key,
-        &proof,
-    )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    Ok(Json(ProofResponse {
-        txid: txid_hex,
-        index,
-        header_blue_score: g.blue_score,
-        epoch_width: g.state.epoch_width,
-        header_commitment: hex::encode(g.state.utxo_commitment),
-        base_block_hash: hex::encode(verified.base_block_hash),
-        base_blue_score: verified.base_blue_score,
-        is_member: matches!(verified.outcome, ProofOutcome::Member(_)),
-        proof_bytes: proof.len(),
-        proof_hex: hex::encode(&proof),
-    }))
+        Ok(Json(ProofResponse {
+            txid: txid_hex,
+            index,
+            header_blue_score: blue_score,
+            epoch_width: state.epoch_width,
+            header_commitment: hex::encode(state.utxo_commitment),
+            base_block_hash: hex::encode(verified.base_block_hash),
+            base_blue_score: verified.base_blue_score,
+            is_member: matches!(verified.outcome, ProofOutcome::Member(_)),
+            proof_bytes: proof.len(),
+            proof_hex: hex::encode(&proof),
+        }))
+    })
+    .await?
 }
 
 async fn get_snapshot_expand(
@@ -530,18 +703,34 @@ async fn get_snapshot_records(
     h.copy_from_slice(&hb);
 
     let peer = Arc::clone(&app.shared.read().await.snapshot_peer);
-    let recs = peer
-        .get_records(&h)
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    let encoded: Vec<(String, String)> = recs
-        .into_iter()
-        .map(|(k, e)| (hex::encode(k), hex::encode(e)))
-        .collect();
-    Ok(Json(RecordsResponse {
-        node_hash: hash_hex,
-        count: encoded.len(),
-        records: encoded,
-    }))
+    let (count, nbytes) = peer
+        .subtree_size(&h)
+        .ok_or((StatusCode::NOT_FOUND, "missing subtree".to_string()))?;
+    if !records_response_allowed(count, nbytes) {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "subtree of {count} records and {nbytes} bytes exceeds the records response cap \
+                 ({MAX_RECORDS_PER_RESPONSE} records, {MAX_RECORD_BYTES_PER_RESPONSE} bytes when \
+                 more than one record); expand it first"
+            ),
+        ));
+    }
+    run_blocking(&app, move || {
+        let recs = peer
+            .get_records(&h)
+            .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        let encoded: Vec<(String, String)> = recs
+            .into_iter()
+            .map(|(k, e)| (hex::encode(k), hex::encode(e)))
+            .collect();
+        Ok(Json(RecordsResponse {
+            node_hash: hash_hex,
+            count: encoded.len(),
+            records: encoded,
+        }))
+    })
+    .await?
 }
 
 #[derive(Serialize)]
@@ -593,16 +782,40 @@ async fn get_delta_proof(
     txid.copy_from_slice(&tx_bytes);
     let key = make_key(&txid, index);
 
-    let g = app.shared.read().await;
-    let mut recent_entries: BTreeMap<Key, Vec<u8>> = BTreeMap::new();
-    for d in collect_raw_diffs(g.active_branch.delta_prev_raw.as_ref())
-        .into_iter()
-        .chain(collect_raw_diffs(g.active_branch.delta_curr_raw.as_ref()))
-    {
-        for (k, e) in &d.additions {
-            recent_entries.insert(*k, e.clone());
-        }
-    }
+    // Clone only the Arcs the proof needs, then release the lock before any work.
+    let (state, branch, blue_score) = {
+        let g = app.shared.read().await;
+        (
+            Arc::clone(&g.state),
+            Arc::clone(&g.active_branch),
+            g.blue_score,
+        )
+    };
+    let cache = Arc::clone(&app.delta_cache);
+    run_blocking(&app, move || {
+        delta_proof_response(&cache, &state, &branch, blue_score, txid_hex, index, key)
+    })
+    .await?
+}
+
+/// Builds `/v1/delta-proof` for `key`. Only the entry of `key` is copied out of the raw diffs.
+fn delta_proof_response(
+    cache: &std::sync::Mutex<DeltaCache>,
+    state: &EpmtState,
+    branch: &BranchData,
+    blue_score: u64,
+    txid_hex: String,
+    index: u32,
+    key: Key,
+) -> Result<Json<DeltaProofResponse>, HandlerError> {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.sync(state, branch);
+    // The latest addition of `key` across both windows (a later block wins).
+    let latest = cache
+        .raw_curr
+        .latest(&key)
+        .or_else(|| cache.raw_prev.latest(&key));
+    let entry: Option<BTreeMap<Key, Vec<u8>>> = latest.map(|e| BTreeMap::from([(key, e.clone())]));
 
     let search_order = [
         (DeltaEpochSlot::DeltaCurr, DeltaEventKind::Removal),
@@ -613,15 +826,23 @@ async fn get_delta_proof(
 
     for (slot, kind) in search_order {
         let lookup = if kind == DeltaEventKind::Addition {
-            Some(&recent_entries)
+            // An addition proof carries the entry; without one it cannot be built.
+            match entry.as_ref() {
+                Some(m) => Some(m),
+                None => continue,
+            }
         } else {
             None
         };
-        if let Ok(proof) = generate_delta_event_proof(&g.state, slot, &key, kind, lookup) {
+        let window = match slot {
+            DeltaEpochSlot::DeltaCurr => &cache.curr,
+            DeltaEpochSlot::DeltaPrev => &cache.prev,
+        };
+        if let Ok(proof) = window.generate_proof(state, slot, &key, kind, lookup) {
             let v = verify_delta_event_proof(
-                &g.state.utxo_commitment,
-                g.blue_score,
-                g.state.epoch_width,
+                &state.utxo_commitment,
+                blue_score,
+                state.epoch_width,
                 &key,
                 &proof,
             )
@@ -629,9 +850,9 @@ async fn get_delta_proof(
             return Ok(Json(DeltaProofResponse {
                 txid: txid_hex,
                 index,
-                header_blue_score: g.blue_score,
-                epoch_width: g.state.epoch_width,
-                header_commitment: hex::encode(g.state.utxo_commitment),
+                header_blue_score: blue_score,
+                epoch_width: state.epoch_width,
+                header_commitment: hex::encode(state.utxo_commitment),
                 epoch_slot: match v.epoch_slot {
                     DeltaEpochSlot::DeltaCurr => "delta_curr",
                     DeltaEpochSlot::DeltaPrev => "delta_prev",
@@ -654,7 +875,14 @@ async fn get_delta_proof(
     ))
 }
 
-async fn post_verify_delta(Json(req): Json<VerifyDeltaRequest>) -> Json<VerifyDeltaResponse> {
+async fn post_verify_delta(
+    State(app): State<AppState>,
+    Json(req): Json<VerifyDeltaRequest>,
+) -> Result<Json<VerifyDeltaResponse>, HandlerError> {
+    run_blocking(&app, move || verify_delta_response(req)).await
+}
+
+fn verify_delta_response(req: VerifyDeltaRequest) -> Json<VerifyDeltaResponse> {
     let run = || -> Result<VerifiedDeltaEvent, String> {
         let hdr_b = hex::decode(&req.header_commitment).map_err(|e| e.to_string())?;
         if hdr_b.len() != 32 {
@@ -768,31 +996,79 @@ async fn post_batch_proof(
         return Err((StatusCode::BAD_REQUEST, "outpoints must be non-empty".into()));
     }
 
-    let g = app.shared.read().await;
-    let proof = generate_batch_proof(&g.state, &keys, &g.active_branch.base_utxos)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let verified = verify_batch_proof(
-        &g.state.utxo_commitment,
-        g.blue_score,
-        g.state.epoch_width,
-        &keys,
-        &proof,
-    )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let (state, branch, blue_score) = {
+        let g = app.shared.read().await;
+        (
+            Arc::clone(&g.state),
+            Arc::clone(&g.active_branch),
+            g.blue_score,
+        )
+    };
+    run_blocking(&app, move || {
+        let proof = generate_batch_proof(&state, &keys, &branch.base_utxos)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let verified = verify_batch_proof(
+            &state.utxo_commitment,
+            blue_score,
+            state.epoch_width,
+            &keys,
+            &proof,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    Ok(Json(BatchProofResponse {
-        header_blue_score: g.blue_score,
-        epoch_width: g.state.epoch_width,
-        header_commitment: hex::encode(g.state.utxo_commitment),
-        base_block_hash: hex::encode(verified.base_block_hash),
-        base_blue_score: verified.base_blue_score,
-        keys_sorted_hex: keys.iter().map(hex::encode).collect(),
-        proof_bytes: proof.len(),
-        proof_hex: hex::encode(&proof),
-    }))
+        Ok(Json(BatchProofResponse {
+            header_blue_score: blue_score,
+            epoch_width: state.epoch_width,
+            header_commitment: hex::encode(state.utxo_commitment),
+            base_block_hash: hex::encode(verified.base_block_hash),
+            base_blue_score: verified.base_blue_score,
+            keys_sorted_hex: keys.iter().map(hex::encode).collect(),
+            proof_bytes: proof.len(),
+            proof_hex: hex::encode(&proof),
+        }))
+    })
+    .await?
 }
 
-async fn post_verify_batch(Json(req): Json<VerifyBatchRequest>) -> Json<VerifyBatchResponse> {
+/// Reads the body only once a work permit is held, so at most `max_concurrent_work` large
+/// bodies (up to `VERIFY_BATCH_MAX_BODY_BYTES` each) are in memory at once.
+async fn post_verify_batch(
+    State(app): State<AppState>,
+    req: Request,
+) -> Result<Json<VerifyBatchResponse>, HandlerError> {
+    let permit = Arc::clone(&app.work_limit)
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server shutting down".to_string(),
+            )
+        })?;
+    let body = axum::body::to_bytes(req.into_body(), VERIFY_BATCH_MAX_BODY_BYTES)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("request body over {VERIFY_BATCH_MAX_BODY_BYTES} bytes or unreadable: {e}"),
+            )
+        })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let req: VerifyBatchRequest = serde_json::from_slice(&body)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("bad JSON: {e}")))?;
+        Ok(verify_batch_response(req))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("worker failed: {e}"),
+        )
+    })?
+}
+
+fn verify_batch_response(req: VerifyBatchRequest) -> Json<VerifyBatchResponse> {
     let run = || -> Result<VerifiedBatchProof, String> {
         let hdr_b = hex::decode(&req.header_commitment).map_err(|e| e.to_string())?;
         if hdr_b.len() != 32 {
@@ -866,7 +1142,6 @@ fn percentile(samples: &VecDeque<f64>, p: f64) -> f64 {
     let idx = ((v.len() - 1) as f64 * p).round() as usize;
     v[idx]
 }
-
 
 async fn get_prometheus_metrics(State(app): State<AppState>) -> impl IntoResponse {
     let g = app.shared.read().await;
@@ -1122,7 +1397,23 @@ async fn post_ingest_block(
 
     let (parent_state, parent_branch, current_snapshot_base) = {
         let g = app.shared.read().await;
-        let pbh = parent_bh_opt.unwrap_or(g.tip_block_hash);
+        // Without a parent the block would be applied on whatever the tip is. That is only
+        // unambiguous before the first block; afterwards the caller must name the parent.
+        let pbh = match parent_bh_opt {
+            Some(p) => p,
+            None if g.blocks_processed == 0 => g.tip_block_hash,
+            None => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "parent_block_hash is required once a block has been ingested; \
+                         sidecar tip is {} at blue score {}",
+                        hex::encode(g.tip_block_hash),
+                        g.blue_score
+                    ),
+                ))
+            }
+        };
         let pstate = if pbh == g.tip_block_hash {
             Arc::clone(&g.state)
         } else {
@@ -1147,38 +1438,54 @@ async fn post_ingest_block(
     // In Spec v2.4, an opening block (de == 1) closes the delta window (O_k, O_{k+1}] that
     // becomes `delta_prev_log`, and resets `delta_curr_gross_mutations` to 0 for the new window.
     let closed_window_gross = parent_state.delta_curr_gross_mutations + block_gross;
-    let t0 = Instant::now();
-    let next_state = Arc::new(
-        parent_state
-            .advance_block(bh, req.blue_score, &rems, &adds, None)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
-    );
-    let dt_us = t0.elapsed().as_secs_f64() * 1e6;
+    let blue_score = req.blue_score;
+    // The block's state transition and any snapshot rebuild run off the async workers.
+    let (next_state, next_branch, rebuilt_peer, dt_us, crossed_epoch) =
+        tokio::task::spawn_blocking(move || -> Result<_, HandlerError> {
+            let t0 = Instant::now();
+            let next_state = Arc::new(
+                parent_state
+                    .advance_block(bh, blue_score, &rems, &adds, None)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
+            );
+            let dt_us = t0.elapsed().as_secs_f64() * 1e6;
 
-    let crossed_epoch = next_state.epoch_id == old_epoch + 1;
-    let next_branch = Arc::new(derive_next_branch(
-        &parent_branch,
-        RawBlockDiff {
-            removals: rems,
-            additions: adds,
-        },
-        crossed_epoch,
-    ));
+            let crossed_epoch = next_state.epoch_id == old_epoch + 1;
+            let next_branch = Arc::new(derive_next_branch(
+                &parent_branch,
+                RawBlockDiff {
+                    removals: rems,
+                    additions: adds,
+                },
+                crossed_epoch,
+            ));
 
-    // Rebuild snapshot peer whenever the base snapshot changes (epoch boundary or reorg onto a
-    // branch with a different base block). Fail the request instead of silently ignoring errors.
-    let rebuilt_peer = if crossed_epoch || next_state.base_block_hash != current_snapshot_base {
-        let peer = HonestSnapshotPeer::new(&next_state, (*next_branch.base_utxos).clone())
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to rebuild snapshot peer: {e}"),
-                )
-            })?;
-        Some(Arc::new(peer))
-    } else {
-        None
-    };
+            // Rebuild snapshot peer whenever the base snapshot changes (epoch boundary or reorg
+            // onto a branch with a different base block). Fail the request instead of silently
+            // ignoring errors.
+            let rebuilt_peer = if crossed_epoch
+                || next_state.base_block_hash != current_snapshot_base
+            {
+                let peer = HonestSnapshotPeer::new(&next_state, (*next_branch.base_utxos).clone())
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("failed to rebuild snapshot peer: {e}"),
+                        )
+                    })?;
+                Some(Arc::new(peer))
+            } else {
+                None
+            };
+            Ok((next_state, next_branch, rebuilt_peer, dt_us, crossed_epoch))
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("worker failed: {e}"),
+            )
+        })??;
 
     let mut g = app.shared.write().await;
     g.coordinator.insert(bh, Arc::clone(&next_state));
@@ -1222,7 +1529,14 @@ async fn post_ingest_block(
     Ok(Json(out))
 }
 
-async fn post_verify(Json(req): Json<VerifyRequest>) -> Json<VerifyResponse> {
+async fn post_verify(
+    State(app): State<AppState>,
+    Json(req): Json<VerifyRequest>,
+) -> Result<Json<VerifyResponse>, HandlerError> {
+    run_blocking(&app, move || verify_response(req)).await
+}
+
+fn verify_response(req: VerifyRequest) -> Json<VerifyResponse> {
     let parse_and_verify = || -> Result<VerifiedProof, String> {
         let hdr_b = hex::decode(&req.header_commitment).map_err(|e| e.to_string())?;
         if hdr_b.len() != 32 {
@@ -1416,6 +1730,31 @@ async fn run_simulator(shared: SharedState, block_ms: u64) {
     }
 }
 
+/// Public routes run under `limits`; the authenticated, serialised ingest route does not, so a
+/// slow epoch boundary is never cut off half way.
+fn build_router(app_state: AppState, limits: RequestLimits) -> Router {
+    let mut app = Router::new()
+        .route("/v1/status", get(get_status))
+        .route("/metrics", get(get_prometheus_metrics))
+        .route("/v1/metrics", get(get_metrics))
+        .route("/v1/epoch/opening", get(get_opening))
+        .route("/v1/attestation", get(get_attestation))
+        .route("/v1/proof/{txid}/{index}", get(get_proof))
+        .route("/v1/snapshot/expand/{hash}", get(get_snapshot_expand))
+        .route("/v1/snapshot/records/{hash}", get(get_snapshot_records))
+        .route("/v1/delta-proof/{txid}/{index}", get(get_delta_proof))
+        .route("/v1/verify", post(post_verify))
+        .route("/v1/batch-proof", post(post_batch_proof))
+        .route("/v1/verify-batch", post(post_verify_batch))
+        .route("/v1/verify-delta", post(post_verify_delta))
+        .route_layer(middleware::from_fn_with_state(limits, limit_requests));
+
+    if app_state.ingest_enabled {
+        app = app.route("/v1/ingest/block", post(post_ingest_block));
+    }
+    app.with_state(app_state)
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
@@ -1532,36 +1871,27 @@ async fn main() {
         tokio::spawn(run_simulator(bg, args.sim_block_ms));
     }
 
+    let work = if args.max_concurrent_work == 0 {
+        std::thread::available_parallelism().map_or(4, |n| n.get())
+    } else {
+        args.max_concurrent_work
+    };
     let app_state = AppState {
         shared,
         ingest_lock: Arc::new(Mutex::new(())),
         ingest_enabled: args.enable_ingest && !args.simulate,
         ingest_secret,
+        work_limit: Arc::new(Semaphore::new(work)),
+        delta_cache: Arc::default(),
     };
-
-    let mut app = Router::new()
-        .route("/v1/status", get(get_status))
-        .route("/metrics", get(get_prometheus_metrics))
-        .route("/v1/metrics", get(get_metrics))
-        .route("/v1/epoch/opening", get(get_opening))
-        .route("/v1/attestation", get(get_attestation))
-        .route("/v1/proof/{txid}/{index}", get(get_proof))
-        .route("/v1/snapshot/expand/{hash}", get(get_snapshot_expand))
-        .route("/v1/snapshot/records/{hash}", get(get_snapshot_records))
-        .route("/v1/delta-proof/{txid}/{index}", get(get_delta_proof))
-        .route("/v1/verify", post(post_verify))
-        .route("/v1/batch-proof", post(post_batch_proof))
-        .route("/v1/verify-batch", post(post_verify_batch))
-        .route("/v1/verify-delta", post(post_verify_delta));
-
-    if app_state.ingest_enabled {
-        app = app.route("/v1/ingest/block", post(post_ingest_block));
-    }
-
-    let app = app.with_state(app_state);
+    let limits = RequestLimits {
+        in_flight: Arc::new(Semaphore::new(args.max_concurrent_requests.max(1))),
+        timeout: Duration::from_secs(args.request_timeout_secs.max(1)),
+    };
+    let app = build_router(app_state, limits);
 
     info!(
-        "kaspa-epmt-sidecar v0.9.9 (E-PMT v2.4, E={}, network={}, mode={}) listening on http://{}",
+        "kaspa-epmt-sidecar v0.9.10 (E-PMT v2.4, E={}, network={}, mode={}) listening on http://{}",
         args.epoch_width, args.network, mode_label, args.listen
     );
     let listener = tokio::net::TcpListener::bind(args.listen)
@@ -1730,5 +2060,405 @@ mod tests {
             "ws://127.0.0.1:18110"
         );
         assert!(Args::try_parse_from(["sidecar", "--network", "devnet"]).is_err());
+    }
+
+    // ---- HTTP surface ----------------------------------------------------------------------
+
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    fn test_app(n_coins: usize, ingest: bool) -> (AppState, BTreeMap<Key, Vec<u8>>) {
+        let mut utxos = BTreeMap::new();
+        for i in 0..n_coins as u32 {
+            let txid = sim_block_hash(1_000_000 + i as u64);
+            utxos.insert(
+                make_key(&txid, i % 3),
+                encode_entry(1 + i as u64, 0, false, 0, None, &[0x51; 34]),
+            );
+        }
+        let gen_bh = sim_block_hash(0);
+        let state = Arc::new(
+            EpmtState::from_genesis(&utxos, gen_bh, 0, 50, 4, KASPA_FINALITY_DEPTH_10BPS, None)
+                .unwrap(),
+        );
+        let coordinator = EpochCoordinator::new(COORDINATOR_WINDOW);
+        coordinator.insert(gen_bh, Arc::clone(&state));
+        let branch = Arc::new(BranchData {
+            base_utxos: Arc::new(utxos.clone()),
+            delta_prev_raw: None,
+            delta_curr_raw: None,
+        });
+        let mut branches = BranchStore::new(COORDINATOR_WINDOW);
+        branches.insert(gen_bh, Arc::clone(&branch));
+        let shared = Arc::new(RwLock::new(SidecarInner {
+            snapshot_peer: Arc::new(HonestSnapshotPeer::new(&state, utxos.clone()).unwrap()),
+            state,
+            coordinator,
+            branches,
+            active_branch: branch,
+            tip_block_hash: gen_bh,
+            snapshot_base_block_hash: gen_bh,
+            blue_score: 0,
+            live_keys: Vec::new(),
+            last_crit_us: 0.0,
+            last_boundary_us: 0.0,
+            blocks_processed: 0,
+            epochs_completed: 0,
+            max_epoch_gross_mutations: 0,
+            max_epoch_net_mutations: 0,
+            total_gross_mutations: 0,
+            total_net_mutations: 0,
+            recent_crit_us: VecDeque::new(),
+            mode_label: "test",
+        }));
+        let app = AppState {
+            shared,
+            ingest_lock: Arc::new(Mutex::new(())),
+            ingest_enabled: ingest,
+            ingest_secret: None,
+            work_limit: Arc::new(Semaphore::new(2)),
+            delta_cache: Arc::default(),
+        };
+        (app, utxos)
+    }
+
+    fn limits(in_flight: usize, timeout: Duration) -> RequestLimits {
+        RequestLimits {
+            in_flight: Arc::new(Semaphore::new(in_flight)),
+            timeout,
+        }
+    }
+
+    async fn call(router: Router, method: &str, uri: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, bytes.to_vec())
+    }
+
+    #[tokio::test]
+    async fn records_route_refuses_a_subtree_over_the_response_cap() {
+        let (app, utxos) = test_app(5_000, false);
+        let (root, count, _) = app.shared.read().await.state.base_triple();
+        assert!(count > MAX_RECORDS_PER_RESPONSE);
+        let router = build_router(app, limits(8, Duration::from_secs(30)));
+        let (st, body) = call(
+            router.clone(),
+            "GET",
+            &format!("/v1/snapshot/records/{}", hex::encode(root)),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(body.len() < 512, "refusal is a short message");
+
+        // A small subtree (one leaf) is still served.
+        let (k, e) = utxos.iter().next().unwrap();
+        let leaf = kaspa_epmt::make_leaf(*k, e, None, kaspa_epmt::Phase::Unmetered).unwrap();
+        let (st, body) = call(
+            router,
+            "GET",
+            &format!("/v1/snapshot/records/{}", hex::encode(leaf.hash())),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["count"], 1);
+    }
+
+    #[tokio::test]
+    async fn verify_batch_reads_bodies_over_two_mib_and_refuses_over_the_cap() {
+        let (app, _) = test_app(10, false);
+        let router = build_router(app, limits(8, Duration::from_secs(60)));
+        let req = |proof_len: usize| {
+            serde_json::to_vec(&serde_json::json!({
+                "header_commitment": "00".repeat(32),
+                "header_blue_score": 1,
+                "epoch_width": 50,
+                "keys_sorted_hex": ["00".repeat(36)],
+                "proof_hex": "00".repeat(proof_len),
+            }))
+            .unwrap()
+        };
+        // 3 MiB of proof (6 MiB of hex): read and answered, here with a verification failure.
+        let (st, body) = call(router.clone(), "POST", "/v1/verify-batch", req(3 << 20)).await;
+        assert_eq!(st, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["valid"], false);
+        // Over the computed cap: refused.
+        let (st, _) = call(
+            router,
+            "POST",
+            "/v1/verify-batch",
+            req(VERIFY_BATCH_MAX_BODY_BYTES / 2 + 1),
+        )
+        .await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn public_routes_enforce_the_concurrency_limit_and_the_timeout() {
+        let (app, _) = test_app(10, false);
+        let proof = format!("/v1/proof/{}/0", "ab".repeat(32));
+        // No free slot: refused at once.
+        let (st, _) = call(
+            build_router(app.clone(), limits(0, Duration::from_secs(30))),
+            "GET",
+            &proof,
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        // Every work permit taken and a short timeout: the request gives up.
+        let held = Arc::clone(&app.work_limit)
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        let (st, body) = call(
+            build_router(app.clone(), limits(8, Duration::from_millis(50))),
+            "GET",
+            &proof,
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, b"request timed out");
+        drop(held);
+        let (st, _) = call(
+            build_router(app, limits(8, Duration::from_secs(30))),
+            "GET",
+            &proof,
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    fn ingest_req(
+        parent: Option<Hash32>,
+        bh: Hash32,
+        bs: u64,
+        rem: Option<Key>,
+        add_tx: Hash32,
+    ) -> IngestBlockRequest {
+        IngestBlockRequest {
+            parent_block_hash: parent.map(hex::encode),
+            block_hash: hex::encode(bh),
+            blue_score: bs,
+            removals: rem
+                .map(|k| OutpointDto {
+                    txid: hex::encode(&k[..32]),
+                    index: u32::from_be_bytes(k[32..36].try_into().unwrap()),
+                })
+                .into_iter()
+                .collect(),
+            additions: vec![IngestAdditionDto {
+                txid: hex::encode(add_tx),
+                index: 0,
+                amount: 7,
+                block_daa_score: bs,
+                is_coinbase: false,
+                spk_version: 0,
+                covenant_id_hex: None,
+                script_hex: "51".into(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn ingest_without_a_parent_is_refused_once_a_block_is_applied() {
+        let (app, _) = test_app(10, true);
+        let gen_bh = sim_block_hash(0);
+        let (b1, b2, b3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let post = |req| post_ingest_block(State(app.clone()), HeaderMap::new(), Json(req));
+        // The first block may omit its parent: it goes on genesis.
+        assert!(post(ingest_req(None, b1, 1, None, [0xa1; 32]))
+            .await
+            .is_ok());
+        // After that a parent-less block is refused, naming the tip, and nothing changes.
+        let err = post(ingest_req(None, b2, 2, None, [0xa2; 32]))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1.contains(&hex::encode(b1)), "{}", err.1);
+        assert_eq!(app.shared.read().await.tip_block_hash, b1);
+        // Naming the tip works; naming an earlier block in the window is a reorg and also works.
+        assert!(post(ingest_req(Some(b1), b2, 2, None, [0xa2; 32]))
+            .await
+            .is_ok());
+        assert!(post(ingest_req(Some(gen_bh), b3, 1, None, [0xa3; 32]))
+            .await
+            .is_ok());
+        assert_eq!(app.shared.read().await.tip_block_hash, b3);
+        // An unknown parent is refused.
+        let err = post(ingest_req(Some([9u8; 32]), [4u8; 32], 2, None, [0xa4; 32]))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn delta_proof_copies_only_the_requested_entry_and_matches_the_window() {
+        let (app, _) = test_app(10, true);
+        let mut parent = sim_block_hash(0);
+        let mut added = Vec::new();
+        for bs in 1..=120u64 {
+            let bh = sim_block_hash(10_000 + bs);
+            let tx = sim_block_hash(20_000 + bs);
+            let req = ingest_req(Some(parent), bh, bs, None, tx);
+            assert!(
+                post_ingest_block(State(app.clone()), HeaderMap::new(), Json(req))
+                    .await
+                    .is_ok()
+            );
+            added.push(tx);
+            parent = bh;
+        }
+        let cache = std::sync::Mutex::new(DeltaCache::default());
+        let (state, branch, bs) = {
+            let g = app.shared.read().await;
+            (
+                Arc::clone(&g.state),
+                Arc::clone(&g.active_branch),
+                g.blue_score,
+            )
+        };
+        // Every addition still in DeltaPrev or DeltaCurr gets a proof that verifies; others 404.
+        let mut found = 0;
+        for tx in &added {
+            let key = make_key(tx, 0);
+            match delta_proof_response(&cache, &state, &branch, bs, hex::encode(tx), 0, key) {
+                Ok(Json(r)) => {
+                    assert_eq!(r.event_kind, "addition");
+                    let proof = hex::decode(&r.proof_hex).unwrap();
+                    let v = verify_delta_event_proof(&state.utxo_commitment, bs, 50, &key, &proof)
+                        .unwrap();
+                    assert!(matches!(v.outcome, DeltaEventOutcome::Added(_)));
+                    found += 1;
+                }
+                Err((st, _)) => assert_eq!(st, StatusCode::NOT_FOUND),
+            }
+        }
+        assert!(found > 50, "found {found}");
+        let absent = make_key(&[0xcc; 32], 0);
+        assert_eq!(
+            delta_proof_response(
+                &cache,
+                &state,
+                &branch,
+                bs,
+                hex::encode([0xcc; 32]),
+                0,
+                absent
+            )
+            .err()
+            .unwrap()
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// One delta window of `blocks` blocks (4 additions each, a few removals) on a wide epoch.
+    fn long_window(blocks: u64) -> (Arc<EpmtState>, BranchData) {
+        let mut utxos = BTreeMap::new();
+        for i in 0..2_000u32 {
+            let txid = sim_block_hash(1_000_000 + i as u64);
+            utxos.insert(
+                make_key(&txid, 0),
+                encode_entry(1 + i as u64, 0, false, 0, None, &[0x51; 34]),
+            );
+        }
+        let removable: Vec<Key> = utxos.keys().copied().collect();
+        let mut state = Arc::new(
+            EpmtState::from_genesis(&utxos, sim_block_hash(0), 0, 100_000, 4, 10_000_000, None)
+                .unwrap(),
+        );
+        let mut branch = BranchData {
+            base_utxos: Arc::new(utxos),
+            delta_prev_raw: None,
+            delta_curr_raw: None,
+        };
+        for bs in 1..=blocks {
+            let bh = sim_block_hash(50_000_000 + bs);
+            let rems: Vec<Key> = removable
+                .get(bs as usize - 1)
+                .copied()
+                .into_iter()
+                .collect();
+            let adds: Vec<(Key, Vec<u8>)> = (0..4u32)
+                .map(|j| {
+                    let tx = sim_block_hash(60_000_000 + bs * 8 + j as u64);
+                    (
+                        make_key(&tx, j),
+                        encode_entry(7 + j as u64, 0, false, 0, None, &[0x52; 34]),
+                    )
+                })
+                .collect();
+            state = Arc::new(state.advance_block(bh, bs, &rems, &adds, None).unwrap());
+            branch = derive_next_branch(
+                &branch,
+                RawBlockDiff {
+                    removals: rems,
+                    additions: adds,
+                },
+                false,
+            );
+        }
+        (state, branch)
+    }
+
+    /// Best of several timings of one absent-key request, in nanoseconds.
+    fn absent_key_cost(
+        cache: &std::sync::Mutex<DeltaCache>,
+        state: &EpmtState,
+        branch: &BranchData,
+        blocks: u64,
+    ) -> u128 {
+        let absent = make_key(&[0xcd; 32], 0);
+        (0..12)
+            .map(|_| {
+                let t = Instant::now();
+                let r = delta_proof_response(
+                    cache,
+                    state,
+                    branch,
+                    blocks,
+                    hex::encode([0xcd; 32]),
+                    0,
+                    absent,
+                );
+                let dt = t.elapsed().as_nanos();
+                assert_eq!(r.err().unwrap().0, StatusCode::NOT_FOUND);
+                dt
+            })
+            .min()
+            .unwrap()
+    }
+
+    #[test]
+    fn delta_proof_cost_does_not_grow_with_the_window() {
+        let (small_state, small_branch) = long_window(1_500);
+        let (big_state, big_branch) = long_window(12_000);
+        // Warm any per-tip cache, then compare a window 8x as long.
+        let (small_cache, big_cache) = (Default::default(), Default::default());
+        absent_key_cost(&small_cache, &small_state, &small_branch, 1_500);
+        absent_key_cost(&big_cache, &big_state, &big_branch, 12_000);
+        let small = absent_key_cost(&small_cache, &small_state, &small_branch, 1_500);
+        let big = absent_key_cost(&big_cache, &big_state, &big_branch, 12_000);
+        assert!(
+            big < small * 3,
+            "absent-key cost grew with the window: {small} ns at 1,500 blocks, {big} ns at 12,000"
+        );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "kaspa-epmt-conformance"
-version = "0.9.9"
+version = "0.9.10"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Checks the E-PMT entry encoding against rusty-kaspa's UtxoEntry; a new field fails the build"

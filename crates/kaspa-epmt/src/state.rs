@@ -43,6 +43,20 @@ pub struct DeltaChunk {
     pub hashed_adds: Box<[HashedAdd]>,
 }
 
+impl Drop for DeltaChunk {
+    // Iterative unlink: a delta log holds one chunk per block, so a recursive drop of a long
+    // uniquely-owned chain can overflow the stack of the thread that drops it.
+    fn drop(&mut self) {
+        let mut cur = self.parent.take();
+        while let Some(chunk) = cur {
+            match Arc::try_unwrap(chunk) {
+                Ok(mut c) => cur = c.parent.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
 pub fn collect_delta_chunks(tail: Option<&Arc<DeltaChunk>>) -> Vec<&Arc<DeltaChunk>> {
     let mut chain: Vec<&Arc<DeltaChunk>> = Vec::new();
     let mut cur = tail;
@@ -58,10 +72,28 @@ pub fn collect_delta_chunks(tail: Option<&Arc<DeltaChunk>>) -> Vec<&Arc<DeltaChu
 /// by `key[0]` so sorting (`key[1..]`) and netting both run in parallel inside L2 cache.
 const RADIX_NET_THRESHOLD: usize = 4096;
 
-/// Serializes a block's removals and hashed additions into a compact record for optional disk spill.
-/// Layout: `u32le(n_rems) || u32le(n_adds) || rems[n_rems * 36] || adds[n_adds * 88]`.
-pub(crate) fn encode_delta_spill_record(removals: &[Key], hashed_adds: &[HashedAdd]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(8 + removals.len() * 36 + hashed_adds.len() * 88);
+/// Bytes of a spill record header: `block_hash[32] || u64le(blue_score) || u32le(n_rems) ||
+/// u32le(n_adds)`.
+pub(crate) const SPILL_RECORD_HEADER_LEN: usize = 48;
+/// Bytes of the trailer that ends every spill file: `magic[8] || u64le(record_count) ||
+/// digest[32]`, where `digest` is BLAKE2b-256 (personal `EPMT-delta-spill`) of every record byte
+/// before the trailer.
+pub(crate) const SPILL_TRAILER_LEN: usize = 48;
+const SPILL_TRAILER_MAGIC: &[u8; 8] = b"EPMTDSP1";
+
+/// Serializes one block's removals and hashed additions into a record for optional disk spill.
+/// Layout: `block_hash[32] || u64le(blue_score) || u32le(n_rems) || u32le(n_adds) ||
+/// rems[n_rems * 36] || adds[n_adds * 88]`. The block fields only name the block in errors.
+pub(crate) fn encode_delta_spill_record(
+    block_hash: &Hash32,
+    blue_score: u64,
+    removals: &[Key],
+    hashed_adds: &[HashedAdd],
+) -> Vec<u8> {
+    let mut buf =
+        Vec::with_capacity(SPILL_RECORD_HEADER_LEN + removals.len() * 36 + hashed_adds.len() * 88);
+    buf.extend_from_slice(block_hash);
+    buf.extend_from_slice(&blue_score.to_le_bytes());
     buf.extend_from_slice(&(removals.len() as u32).to_le_bytes());
     buf.extend_from_slice(&(hashed_adds.len() as u32).to_le_bytes());
     for k in removals {
@@ -75,52 +107,130 @@ pub(crate) fn encode_delta_spill_record(removals: &[Key], hashed_adds: &[HashedA
     buf
 }
 
-/// Decodes and nets a concatenated sequence of delta spill records using the same 256-way MSD
-/// radix algorithm as `net_delta_log`. Holds the whole log in RAM; the fold streams the spill
-/// file through `SpillPartition` instead, and this is kept as the reference for its tests.
-#[cfg(test)]
-pub(crate) fn net_delta_spill_bytes(data: &[u8]) -> Result<(Vec<FoldOp>, u64)> {
-    let mut chunks: Vec<(Vec<Key>, Vec<HashedAdd>)> = Vec::new();
-    let mut pos = 0usize;
-    while pos < data.len() {
-        if pos + 8 > data.len() {
-            return Err(EpmtError::Storage("truncated delta spill record header".into()));
+/// Running integrity state of a spill file: the number of records written and the BLAKE2b-256
+/// state over their bytes. `trailer` gives the bytes that end the file.
+#[derive(Clone)]
+pub(crate) struct SpillDigest {
+    records: u64,
+    hasher: blake2b_simd::State,
+}
+
+impl SpillDigest {
+    pub(crate) fn new() -> Self {
+        Self {
+            records: 0,
+            hasher: blake2b_simd::Params::new()
+                .hash_length(32)
+                .personal(b"EPMT-delta-spill")
+                .to_state(),
         }
-        let n_rems = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        let n_adds = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        pos += 8;
-        let rem_bytes = n_rems
-            .checked_mul(36)
-            .ok_or_else(|| EpmtError::Storage("delta spill rem overflow".into()))?;
-        let add_bytes = n_adds
-            .checked_mul(88)
-            .ok_or_else(|| EpmtError::Storage("delta spill add overflow".into()))?;
-        if pos.saturating_add(rem_bytes).saturating_add(add_bytes) > data.len() {
-            return Err(EpmtError::Storage("truncated delta spill record body".into()));
-        }
-        let mut rems = Vec::with_capacity(n_rems);
-        for _ in 0..n_rems {
-            let mut k = [0u8; 36];
-            k.copy_from_slice(&data[pos..pos + 36]);
-            pos += 36;
-            rems.push(k);
-        }
-        let mut adds = Vec::with_capacity(n_adds);
-        for _ in 0..n_adds {
-            let mut key = [0u8; 36];
-            key.copy_from_slice(&data[pos..pos + 36]);
-            let entry_len = u32::from_le_bytes(data[pos + 36..pos + 40].try_into().unwrap());
-            let mut leaf_hash = [0u8; 48];
-            leaf_hash.copy_from_slice(&data[pos + 40..pos + 88]);
-            pos += 88;
-            adds.push(HashedAdd {
-                key,
-                entry_len,
-                leaf_hash,
-            });
-        }
-        chunks.push((rems, adds));
     }
+
+    pub(crate) fn push(&mut self, rec: &[u8]) {
+        self.records += 1;
+        self.hasher.update(rec);
+    }
+
+    pub(crate) fn trailer(&self) -> [u8; SPILL_TRAILER_LEN] {
+        let mut out = [0u8; SPILL_TRAILER_LEN];
+        out[0..8].copy_from_slice(SPILL_TRAILER_MAGIC);
+        out[8..16].copy_from_slice(&self.records.to_le_bytes());
+        out[16..48].copy_from_slice(self.hasher.finalize().as_bytes());
+        out
+    }
+}
+
+/// Streams the records of spill file `path` in order, checking its trailer (magic, record count,
+/// digest) once the last record has been read. Any altered, truncated or extended file is an
+/// error; `f` may already have seen records of such a file, so a caller acts on them only after
+/// this returns `Ok`.
+pub(crate) fn for_each_spill_record(
+    path: &std::path::Path,
+    f: &mut dyn FnMut(&Hash32, u64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    use std::io::Read;
+    let rd_err =
+        |e: std::io::Error| EpmtError::Storage(format!("read delta spill {}: {e}", path.display()));
+    let bad = |what: &str| {
+        EpmtError::Storage(format!(
+            "delta spill {} failed its integrity check: {what}",
+            path.display()
+        ))
+    };
+    let file = std::fs::File::open(path).map_err(rd_err)?;
+    let len = file.metadata().map_err(rd_err)?.len();
+    if len < SPILL_TRAILER_LEN as u64 {
+        return Err(bad("shorter than its trailer"));
+    }
+    let data_len = len - SPILL_TRAILER_LEN as u64;
+    let mut rd = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut digest = SpillDigest::new();
+    let mut pos = 0u64;
+    let mut hdr = [0u8; SPILL_RECORD_HEADER_LEN];
+    let mut body = Vec::new();
+    while pos < data_len {
+        if data_len - pos < SPILL_RECORD_HEADER_LEN as u64 {
+            return Err(bad("truncated record header"));
+        }
+        rd.read_exact(&mut hdr).map_err(rd_err)?;
+        let n_rems = u32::from_le_bytes(hdr[40..44].try_into().unwrap()) as u64;
+        let n_adds = u32::from_le_bytes(hdr[44..48].try_into().unwrap()) as u64;
+        let body_len = n_rems * 36 + n_adds * 88;
+        if data_len - pos - (SPILL_RECORD_HEADER_LEN as u64) < body_len {
+            return Err(bad("truncated record body"));
+        }
+        body.clear();
+        body.extend_from_slice(&hdr);
+        body.resize(SPILL_RECORD_HEADER_LEN + body_len as usize, 0);
+        rd.read_exact(&mut body[SPILL_RECORD_HEADER_LEN..])
+            .map_err(rd_err)?;
+        digest.push(&body);
+        let block_hash: Hash32 = hdr[0..32].try_into().unwrap();
+        let blue_score = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+        f(&block_hash, blue_score, &body)?;
+        pos += SPILL_RECORD_HEADER_LEN as u64 + body_len;
+    }
+    let mut trailer = [0u8; SPILL_TRAILER_LEN];
+    rd.read_exact(&mut trailer).map_err(rd_err)?;
+    if trailer != digest.trailer() {
+        return Err(bad("record count or digest does not match its trailer"));
+    }
+    Ok(())
+}
+
+/// Splits the body of a spill record (as passed by `for_each_spill_record`) into its removals
+/// and additions.
+pub(crate) fn decode_spill_record(rec: &[u8]) -> (Vec<Key>, Vec<HashedAdd>) {
+    let n_rems = u32::from_le_bytes(rec[40..44].try_into().unwrap()) as usize;
+    let n_adds = u32::from_le_bytes(rec[44..48].try_into().unwrap()) as usize;
+    let mut pos = SPILL_RECORD_HEADER_LEN;
+    let mut rems = Vec::with_capacity(n_rems);
+    for _ in 0..n_rems {
+        rems.push(rec[pos..pos + 36].try_into().unwrap());
+        pos += 36;
+    }
+    let mut adds = Vec::with_capacity(n_adds);
+    for _ in 0..n_adds {
+        adds.push(HashedAdd {
+            key: rec[pos..pos + 36].try_into().unwrap(),
+            entry_len: u32::from_le_bytes(rec[pos + 36..pos + 40].try_into().unwrap()),
+            leaf_hash: rec[pos + 40..pos + 88].try_into().unwrap(),
+        });
+        pos += 88;
+    }
+    (rems, adds)
+}
+
+/// Decodes and nets the records of spill file `path` using the same 256-way MSD radix algorithm
+/// as `net_delta_log`. Holds the whole log in RAM; the fold streams the spill file through
+/// `SpillPartition` instead, and this is kept as the reference for its tests.
+#[cfg(test)]
+pub(crate) fn net_delta_spill_bytes(path: &std::path::Path) -> Result<(Vec<FoldOp>, u64)> {
+    let mut chunks: Vec<(Vec<Key>, Vec<HashedAdd>)> = Vec::new();
+    for_each_spill_record(path, &mut |_, _, rec| {
+        chunks.push(decode_spill_record(rec));
+        Ok(())
+    })?;
     let slice_refs: Vec<(&[Key], &[HashedAdd])> = chunks
         .iter()
         .map(|(r, a)| (r.as_slice(), a.as_slice()))
@@ -168,63 +278,47 @@ impl SpillPartition {
     }
 
     /// Streams `spill_path` once through a bounded reader and writes its events to the bucket
-    /// files. Peak memory is the reader buffer plus at most 256 flush buffers (about 2 MiB).
+    /// files. Peak memory is the reader buffer, one record and at most 256 flush buffers (about
+    /// 2 MiB). The file's trailer is checked before this returns, so an altered or truncated file
+    /// is an error and is never folded.
     pub(crate) fn build(spill_path: &std::path::Path) -> Result<Self> {
-        use std::io::Read;
         let mut dir = spill_path.as_os_str().to_owned();
         dir.push(".part");
         let part = SpillPartition { dir: dir.into() };
         let _ = std::fs::remove_dir_all(&part.dir);
         std::fs::create_dir_all(&part.dir).map_err(|e| {
-            EpmtError::Storage(format!("create spill partition {}: {e}", part.dir.display()))
+            EpmtError::Storage(format!(
+                "create spill partition {}: {e}",
+                part.dir.display()
+            ))
         })?;
-        let rd_err =
-            |e: std::io::Error| EpmtError::Storage(format!("read delta spill {}: {e}", spill_path.display()));
-        let file = std::fs::File::open(spill_path).map_err(rd_err)?;
-        let mut rd = std::io::BufReader::with_capacity(64 * 1024, file);
         let mut bufs: Vec<Vec<u8>> = vec![Vec::new(); 256];
-        let mut hdr = [0u8; 8];
-        let mut rec = [0u8; 88];
-        loop {
-            // A record header may only start at end of file or be complete.
-            let mut got = 0usize;
-            while got < hdr.len() {
-                let n = rd.read(&mut hdr[got..]).map_err(rd_err)?;
-                if n == 0 {
-                    break;
+        for_each_spill_record(spill_path, &mut |_, _, rec| {
+            let n_rems = u32::from_le_bytes(rec[40..44].try_into().unwrap()) as usize;
+            let mut pos = SPILL_RECORD_HEADER_LEN;
+            let mut event = |tag: u8, ev: &[u8]| -> Result<()> {
+                let b = ev[0] as usize;
+                if bufs[b].capacity() == 0 {
+                    // Sized so a buffer never reallocates before its flush.
+                    bufs[b].reserve_exact(SPILL_PART_FLUSH_BYTES + SPILL_PART_ADD_BYTES);
                 }
-                got += n;
-            }
-            if got == 0 {
-                break;
-            }
-            if got < hdr.len() {
-                return Err(EpmtError::Storage("truncated delta spill record header".into()));
-            }
-            let n_rems = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-            let n_adds = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-            for (n, len, tag) in [(n_rems, 36usize, 0x00u8), (n_adds, 88usize, 0x01u8)] {
-                for _ in 0..n {
-                    rd.read_exact(&mut rec[..len]).map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                            EpmtError::Storage("truncated delta spill record body".into())
-                        } else {
-                            rd_err(e)
-                        }
-                    })?;
-                    let b = rec[0] as usize;
-                    if bufs[b].capacity() == 0 {
-                        // Sized so a buffer never reallocates before its flush.
-                        bufs[b].reserve_exact(SPILL_PART_FLUSH_BYTES + SPILL_PART_ADD_BYTES);
-                    }
-                    bufs[b].push(tag);
-                    bufs[b].extend_from_slice(&rec[..len]);
-                    if bufs[b].len() >= SPILL_PART_FLUSH_BYTES {
-                        part.append(b, &mut bufs[b])?;
-                    }
+                bufs[b].push(tag);
+                bufs[b].extend_from_slice(ev);
+                if bufs[b].len() >= SPILL_PART_FLUSH_BYTES {
+                    part.append(b, &mut bufs[b])?;
                 }
+                Ok(())
+            };
+            for _ in 0..n_rems {
+                event(0x00, &rec[pos..pos + 36])?;
+                pos += 36;
             }
-        }
+            while pos < rec.len() {
+                event(0x01, &rec[pos..pos + 88])?;
+                pos += 88;
+            }
+            Ok(())
+        })?;
         for (b, buf) in bufs.iter_mut().enumerate() {
             if !buf.is_empty() {
                 part.append(b, buf)?;
@@ -488,9 +582,21 @@ pub fn hash_block_diff_slices<E: AsRef<[u8]> + Sync>(
         }
     }
 
+    // Spec 6 step 4: a diff whose page list exceeds MAX_DIFF_PAGES could be committed but never
+    // proven, so the block is rejected here.
+    let n_pages = rems.len().div_ceil(PAGE_SIZE) + add_indices.len().div_ceil(PAGE_SIZE);
+    if n_pages > kaspa_epmt_verify::MAX_DIFF_PAGES {
+        return Err(EpmtError::DiffTooManyPages {
+            pages: n_pages,
+            max: kaspa_epmt_verify::MAX_DIFF_PAGES,
+        });
+    }
+
     let mut hashed_adds: Vec<HashedAdd> = Vec::with_capacity(add_indices.len());
     for &idx in &add_indices {
         let entry_bytes = additions[idx].1.as_ref();
+        // Spec 4.2: only valid entries are committed (checked in key order).
+        kaspa_epmt_verify::validate_entry(entry_bytes)?;
         let elen = u32::try_from(entry_bytes.len())
             .map_err(|_| EpmtError::EntryTooLarge(entry_bytes.len()))?;
         hashed_adds.push(HashedAdd {
@@ -1368,17 +1474,73 @@ mod tests {
         assert!(ok > 1000 && err > 500 && cancelled_any > 500, "coverage: ok={ok} err={err} cancelled={cancelled_any}");
     }
 
+    /// Writes `chain` as a spill file the way the engine does: records, then the trailer.
+    fn write_test_spill(path: &std::path::Path, chain: &[&Arc<DeltaChunk>]) {
+        let mut spill = Vec::new();
+        let mut digest = SpillDigest::new();
+        for c in chain {
+            let rec =
+                encode_delta_spill_record(&c.block_hash, c.blue_score, &c.removals, &c.hashed_adds);
+            digest.push(&rec);
+            spill.extend_from_slice(&rec);
+        }
+        spill.extend_from_slice(&digest.trailer());
+        std::fs::write(path, &spill).unwrap();
+    }
+
+    #[test]
+    fn spill_file_altered_or_truncated_is_rejected() {
+        let mut rng = StdRng::seed_from_u64(0x2026_1208);
+        let tail = random_chain(&mut rng, 200, 6, 20, false);
+        let chain = collect_delta_chunks(tail.as_ref());
+        let dir =
+            std::env::temp_dir().join(format!("epmt_spill_tamper_unit_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("delta_ep_0.bin");
+        write_test_spill(&path, &chain);
+        let good = std::fs::read(&path).unwrap();
+        assert!(SpillPartition::build(&path).is_ok());
+        let first_len = encode_delta_spill_record(
+            &chain[0].block_hash,
+            chain[0].blue_score,
+            &chain[0].removals,
+            &chain[0].hashed_adds,
+        )
+        .len();
+        let mut flipped = good.clone();
+        flipped[first_len + 60] ^= 1;
+        let mut no_last = good[..first_len].to_vec();
+        no_last.extend_from_slice(&good[good.len() - SPILL_TRAILER_LEN..]);
+        for bad in [
+            flipped,
+            no_last,
+            good[..good.len() - SPILL_TRAILER_LEN].to_vec(),
+            good[..good.len() - 1].to_vec(),
+            [good.as_slice(), &good[..first_len]].concat(),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            assert!(matches!(
+                SpillPartition::build(&path),
+                Err(EpmtError::Storage(_))
+            ));
+            assert!(net_delta_spill_bytes(&path).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn net_delta_spill_bytes_matches_net_delta_log() {
         let mut rng = StdRng::seed_from_u64(0x2026_0971);
         for &(universe, chunks, per) in &[(64u32, 6usize, 12usize), (2500, 16, 400)] {
             let tail = random_chain(&mut rng, universe, chunks, per, false);
             let chain = collect_delta_chunks(tail.as_ref());
-            let mut spill = Vec::new();
-            for c in &chain {
-                spill.extend_from_slice(&encode_delta_spill_record(&c.removals, &c.hashed_adds));
-            }
-            let got = net_delta_spill_bytes(&spill);
+            let dir =
+                std::env::temp_dir().join(format!("epmt_spill_ref_unit_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("delta_ep_0.bin");
+            write_test_spill(&path, &chain);
+            let got = net_delta_spill_bytes(&path);
+            let _ = std::fs::remove_dir_all(&dir);
             let want = net_delta_log(tail.as_ref());
             assert!(same(&got, &want));
         }
@@ -1394,11 +1556,7 @@ mod tests {
             let mut rng = StdRng::seed_from_u64(0x2026_1207 + seed);
             let (universe, chunks, per) = if seed % 4 == 0 { (3000, 20, 400) } else { (200, 8, 30) };
             let tail = random_chain(&mut rng, universe, chunks, per, seed % 3 != 0);
-            let mut spill = Vec::new();
-            for c in &collect_delta_chunks(tail.as_ref()) {
-                spill.extend_from_slice(&encode_delta_spill_record(&c.removals, &c.hashed_adds));
-            }
-            std::fs::write(&path, &spill).unwrap();
+            write_test_spill(&path, &collect_delta_chunks(tail.as_ref()));
             let want = net_delta_log(tail.as_ref());
             seen_err |= want.is_err();
             // One `key[0]` bucket per group (pin depth >= 8) and groups of 8 (pin depth 5).

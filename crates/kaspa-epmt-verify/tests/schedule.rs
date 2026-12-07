@@ -254,6 +254,16 @@ fn new_rejects_every_rule_with_a_typed_error() {
                 prev_ghostdag_k: 6,
             },
         ),
+        // k rises at the crossing (2 -> 6): the crossing block's selected parent may be 7 back,
+        // past the whole last epoch of width 5, so its parent epoch is two behind.
+        (
+            vec![sp(0, 5, 2, 40), sp(20, 8, 6, 40)],
+            PrevWidthNotAboveK {
+                index: 1,
+                prev_epoch_width: 5,
+                ghostdag_k: 6,
+            },
+        ),
         // Computed: 10 -> 25 BPS with E = 100 x BPS fails divisibility of the 10 BPS finality
         // depth still in force at the start of the new segment (432,000 mod 2,500 = 2,000).
         (

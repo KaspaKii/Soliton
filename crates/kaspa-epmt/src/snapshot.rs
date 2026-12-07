@@ -6,11 +6,20 @@ use crate::hash::{compute_leaf_hash, h48, Hash32, Hash48, Phase, TAG_NODE};
 use crate::hybrid::{top_bits, HybridPmt, PageWrite, SubtreeStore, SubtreeTriple};
 use crate::state::EpmtState;
 use crate::tree::{build_from_sorted_leaves, make_leaf_from_hash, TreeNode};
-use crate::{pack_u48, EpochSchedule, Key, KEY_LEN, MAX_U48};
+use crate::{first_diff_bit, pack_u48, EpochSchedule, Key, KEY_LEN, MAX_U48};
 
 pub use kaspa_epmt_verify::{ExpansionEdge, VerifiedOpening, MAX_WIRE_EXPANSION_EDGES};
 
 pub const DEFAULT_MAX_FRONTIER_ENTRIES: usize = 65_536;
+/// Most records one records response may carry. [`HonestSnapshotPeer::get_records`] refuses a
+/// larger subtree, and the sync driver never asks for one (its count cap is clamped to this).
+pub const MAX_RECORDS_PER_RESPONSE: u64 = 4_096;
+/// Largest entry byte total of a records response with more than one record. A single record is
+/// always served: it cannot be split further.
+pub const MAX_RECORD_BYTES_PER_RESPONSE: u64 = 1 << 20;
+/// Most levels [`HonestSnapshotPeer::expand`] walks for one request, matching the driver's
+/// per-request edge limit of `2^12 - 1`.
+pub const MAX_EXPAND_LEVELS: usize = 12;
 const STREAM_WRITE_BATCH_PAGES: usize = 256;
 
 /// Decodes a length-prefixed wire list of `ExpansionEdge`s safely (delegates to `kaspa-epmt-verify`).
@@ -72,7 +81,18 @@ pub struct HonestSnapshotPeer {
     by_hash: HashMap<Hash48, Arc<TreeNode>>,
 }
 
+/// Whether a subtree of `count` records and `nbytes` entry bytes fits one records response
+/// ([`MAX_RECORDS_PER_RESPONSE`], [`MAX_RECORD_BYTES_PER_RESPONSE`]).
+pub fn records_response_allowed(count: u64, nbytes: u64) -> bool {
+    count <= MAX_RECORDS_PER_RESPONSE && (count <= 1 || nbytes <= MAX_RECORD_BYTES_PER_RESPONSE)
+}
+
 impl HonestSnapshotPeer {
+    /// `(count, nbytes)` of the subtree rooted at `node_hash`, if this peer serves it.
+    pub fn subtree_size(&self, node_hash: &Hash48) -> Option<(u64, u64)> {
+        self.by_hash.get(node_hash).map(|n| (n.count(), n.nbytes()))
+    }
+
     pub fn new(state: &EpmtState, base_utxos: BTreeMap<Key, Vec<u8>>) -> Result<Self> {
         let opening = state.epoch_opening()?;
         let mut by_hash = HashMap::new();
@@ -114,6 +134,7 @@ impl SnapshotPeer for HonestSnapshotPeer {
         if !matches!(node.as_ref(), TreeNode::Internal(_)) {
             return Err(EpmtError::Snapshot("cannot expand leaf"));
         }
+        let max_levels = max_levels.min(MAX_EXPAND_LEVELS);
         let mut edges = Vec::new();
         let mut queue: VecDeque<(Arc<TreeNode>, usize)> = VecDeque::new();
         queue.push_back((Arc::clone(node), 0));
@@ -148,6 +169,11 @@ impl SnapshotPeer for HonestSnapshotPeer {
             .by_hash
             .get(node_hash)
             .ok_or(EpmtError::Snapshot("missing subtree"))?;
+        if !records_response_allowed(node.count(), node.nbytes()) {
+            return Err(EpmtError::Snapshot(
+                "subtree exceeds the records response cap",
+            ));
+        }
         let mut out = Vec::with_capacity(node.count() as usize);
         fn collect(
             cur: &TreeNode,
@@ -204,6 +230,8 @@ pub struct StreamingSnapshotStats<S: SubtreeStore> {
 pub struct SnapshotBudget {
     pub max_frontier_entries: usize,
     pub max_total_coins: u64,
+    /// Expansion and records requests allowed to each peer. A peer that reaches it is dropped
+    /// and the next peer is tried; sync fails only when no peer remains.
     pub max_rpcs: usize,
 }
 
@@ -214,6 +242,93 @@ impl Default for SnapshotBudget {
             max_total_coins: MAX_U48,
             max_rpcs: usize::MAX,
         }
+    }
+}
+
+/// Joins the verified records subtrees, in key order, into the canonical crit-bit root.
+///
+/// Each subtree was rebuilt canonically from its own records. It is a subtree of the canonical
+/// trie over all records only if its internal split depth is deeper than the split depth to
+/// each neighbouring subtree; the joins between neighbours then follow from those boundary
+/// depths alone. Memory is O(288) entries.
+struct CanonicalJoin {
+    /// Right spine: `(left subtree triple, split depth joining it to what follows)`, with split
+    /// depths strictly increasing towards the top.
+    spine: Vec<((Hash48, u64, u64), u16)>,
+    /// Rightmost subtree, its last key and its internal split depth (`None` for one record).
+    right: Option<((Hash48, u64, u64), Key, Option<u16>)>,
+}
+
+impl CanonicalJoin {
+    fn new() -> Self {
+        Self {
+            spine: Vec::new(),
+            right: None,
+        }
+    }
+
+    fn join(
+        left: (Hash48, u64, u64),
+        right: (Hash48, u64, u64),
+        d: u16,
+    ) -> Result<(Hash48, u64, u64)> {
+        let c = left
+            .1
+            .checked_add(right.1)
+            .ok_or(EpmtError::Snapshot("joined count overflow"))?;
+        let b = left
+            .2
+            .checked_add(right.2)
+            .ok_or(EpmtError::Snapshot("joined bytes overflow"))?;
+        let mut pre = [0u8; 122];
+        pre[0..2].copy_from_slice(&d.to_le_bytes());
+        pre[2..8].copy_from_slice(&pack_u48(left.1)?);
+        pre[8..14].copy_from_slice(&pack_u48(left.2)?);
+        pre[14..20].copy_from_slice(&pack_u48(right.1)?);
+        pre[20..26].copy_from_slice(&pack_u48(right.2)?);
+        pre[26..74].copy_from_slice(&left.0);
+        pre[74..122].copy_from_slice(&right.0);
+        Ok((h48(TAG_NODE, &pre, None, Phase::Unmetered), c, b))
+    }
+
+    /// Adds the next subtree (records strictly above every earlier one).
+    fn push(&mut self, triple: (Hash48, u64, u64), first: &Key, last: &Key) -> Result<()> {
+        let internal = if first == last {
+            None
+        } else {
+            Some(first_diff_bit(first, last).ok_or(EpmtError::DuplicateKey)?)
+        };
+        let Some((mut node, prev_last, prev_internal)) = self.right.take() else {
+            self.right = Some((triple, *last, internal));
+            return Ok(());
+        };
+        let d = first_diff_bit(&prev_last, first).ok_or(EpmtError::DuplicateKey)?;
+        if prev_internal.is_some_and(|x| x <= d) || internal.is_some_and(|x| x <= d) {
+            return Err(EpmtError::Snapshot("records subtree is not canonical"));
+        }
+        while let Some(&(left, ld)) = self.spine.last() {
+            if ld < d {
+                break;
+            }
+            if ld == d {
+                return Err(EpmtError::Snapshot("records subtree is not canonical"));
+            }
+            self.spine.pop();
+            node = Self::join(left, node, ld)?;
+        }
+        self.spine.push((node, d));
+        self.right = Some((triple, *last, internal));
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Option<(Hash48, u64, u64)>> {
+        let Some((mut node, _, _)) = self.right.take() else {
+            return Ok(None);
+        };
+        while let Some((left, ld)) = self.spine.pop() {
+            node = Self::join(left, node, ld)?;
+        }
+        Ok(Some(node))
     }
 }
 
@@ -292,6 +407,56 @@ fn verify_expansion_ordered(
     Ok(ordered)
 }
 
+/// Checks one records response for the frontier entry `(h, c, b)` (Spec Section 9.6 step 4):
+/// exactly `c` records, keys strictly ascending and above `prev_key`, entry lengths that fit
+/// `u32`, pass the Section 4.2 entry check and sum to `b`, all before any hashing; then the rebuilt subtree root must equal `h`.
+fn verify_records_chunk(
+    recs: Vec<(Key, Vec<u8>)>,
+    h: Hash48,
+    c: u64,
+    b: u64,
+    prev_key: Option<Key>,
+) -> Result<Vec<(Key, Vec<u8>, Hash48)>> {
+    if recs.len() as u64 != c {
+        return Err(EpmtError::Snapshot("record count mismatch"));
+    }
+    let mut total_b = 0u64;
+    let mut prev_k = prev_key;
+    for (k, e) in &recs {
+        if prev_k.is_some_and(|pk| *k <= pk) {
+            return Err(EpmtError::Snapshot(
+                "records not strictly ascending across chunks",
+            ));
+        }
+        prev_k = Some(*k);
+        u32::try_from(e.len()).map_err(|_| EpmtError::EntryTooLarge(e.len()))?;
+        // Spec Section 4.2: a committed entry is always valid, so a record that is not is refused
+        // here, before it can be hashed or handed to the caller.
+        kaspa_epmt_verify::validate_entry(e)?;
+        total_b = total_b
+            .checked_add(e.len() as u64)
+            .ok_or(EpmtError::Snapshot("record bytes overflow"))?;
+    }
+    if total_b != b {
+        return Err(EpmtError::Snapshot("record byte total mismatch"));
+    }
+    let mut leaves = Vec::with_capacity(recs.len());
+    let mut verified = Vec::with_capacity(recs.len());
+    for (k, e) in recs {
+        #[cfg(test)]
+        tests::LEAF_HASHES.with(|n| n.set(n.get() + 1));
+        let lh = compute_leaf_hash(&k, &e, None, Phase::Unmetered)?;
+        leaves.push(make_leaf_from_hash(k, e.len() as u32, lh));
+        verified.push((k, e, lh));
+    }
+    let rebuilt = build_from_sorted_leaves(&leaves, None, Phase::Unmetered)?
+        .ok_or(EpmtError::Snapshot("empty rebuilt subtree"))?;
+    if rebuilt.hash() != h {
+        return Err(EpmtError::Snapshot("rebuilt subtree hash mismatch"));
+    }
+    Ok(verified)
+}
+
 /// Core deterministic left-to-right DFS snapshot driver.
 /// Invokes `on_verified_chunk` with strictly ascending `(Key, Vec<u8>, Hash48)` chunks whose
 /// subtree hashes have already been cryptographically verified against the confirmed header.
@@ -314,12 +479,16 @@ where
     if epoch_width == 0 {
         return Err(EpmtError::Snapshot("epoch_width must be > 0"));
     }
-    let mut active: Vec<&dyn SnapshotPeer> = peers.to_vec();
+    // A server refuses records requests above these caps, so never ask for more.
+    let count_cap = count_cap.min(MAX_RECORDS_PER_RESPONSE);
+    let byte_cap = byte_cap.min(MAX_RECORD_BYTES_PER_RESPONSE);
+    // Each active peer with the number of expansion and records requests it has served.
+    let mut active: Vec<(&dyn SnapshotPeer, usize)> = peers.iter().map(|p| (*p, 0)).collect();
     let mut faulted = 0usize;
     let mut opening: Option<VerifiedOpening> = None;
 
     while !active.is_empty() && opening.is_none() {
-        let peer = active[0];
+        let peer = active[0].0;
         let res = (|| -> Result<VerifiedOpening> {
             let raw = peer.get_opening()?;
             verify_opening_bytes(
@@ -358,6 +527,7 @@ where
     let mut peak_ram = 60usize;
     let mut payload_bytes = 196usize;
     let mut rr = 0usize;
+    let mut joined = CanonicalJoin::new();
 
     while let Some((h, c, b, parent_d)) = frontier.pop() {
         peak_frontier = peak_frontier.max(frontier.len() + 1);
@@ -365,11 +535,15 @@ where
         let mut done = false;
 
         while !active.is_empty() && !done {
-            if exp_rpcs.saturating_add(rec_rpcs) >= budget.max_rpcs {
-                return Err(EpmtError::Snapshot("snapshot RPC budget exceeded"));
-            }
             let idx = rr % active.len();
-            let peer = active[idx];
+            if active[idx].1 >= budget.max_rpcs {
+                // This peer has used its request budget: drop it and try the next one.
+                active.remove(idx);
+                faulted += 1;
+                continue;
+            }
+            active[idx].1 += 1;
+            let peer = active[idx].0;
 
             if need_expand {
                 exp_rpcs += 1;
@@ -414,42 +588,10 @@ where
                 rec_rpcs += 1;
                 let step_res: Result<Vec<(Key, Vec<u8>, Hash48)>> = (|| {
                     let recs = peer.get_records(&h)?;
-                    if recs.len() as u64 != c {
-                        return Err(EpmtError::Snapshot("record count mismatch"));
-                    }
-                    let mut total_b = 0u64;
-                    let mut prev_k = last_seen_key;
-                    let mut leaves = Vec::with_capacity(recs.len());
-                    let mut verified = Vec::with_capacity(recs.len());
-                    for (k, e) in recs {
-                        if let Some(pk) = prev_k {
-                            if k <= pk {
-                                return Err(EpmtError::Snapshot(
-                                    "records not strictly ascending across chunks",
-                                ));
-                            }
-                        }
-                        prev_k = Some(k);
-                        let elen = u32::try_from(e.len())
-                            .map_err(|_| EpmtError::EntryTooLarge(e.len()))?;
-                        total_b = total_b
-                            .checked_add(e.len() as u64)
-                            .ok_or(EpmtError::Snapshot("record bytes overflow"))?;
-                        let lh = compute_leaf_hash(&k, &e, None, Phase::Unmetered)?;
-                        leaves.push(make_leaf_from_hash(k, elen, lh));
-                        verified.push((k, e, lh));
-                    }
-                    if total_b != b {
-                        return Err(EpmtError::Snapshot("record byte total mismatch"));
-                    }
-                    let rebuilt = build_from_sorted_leaves(&leaves, None, Phase::Unmetered)?
-                        .ok_or(EpmtError::Snapshot("empty rebuilt subtree"))?;
-                    if rebuilt.hash() != h {
-                        return Err(EpmtError::Snapshot("rebuilt subtree hash mismatch"));
-                    }
+                    let verified = verify_records_chunk(recs, h, c, b, last_seen_key)?;
                     let chunk_bytes = (c as usize)
                         .checked_mul(KEY_LEN)
-                        .and_then(|v| v.checked_add(total_b as usize))
+                        .and_then(|v| v.checked_add(b as usize))
                         .ok_or(EpmtError::Snapshot("chunk bytes overflow"))?;
                     payload_bytes = payload_bytes
                         .checked_add(chunk_bytes)
@@ -459,7 +601,12 @@ where
                 })();
                 match step_res {
                     Ok(verified) => {
-                        if let Some((last_k, _, _)) = verified.last() {
+                        if let (Some((first_k, _, _)), Some((last_k, _, _))) =
+                            (verified.first(), verified.last())
+                        {
+                            // A failure here means the committed tree itself is not canonical
+                            // (no peer can change a verified subtree), so the sync stops.
+                            joined.push((h, c, b), first_k, last_k)?;
                             last_seen_key = Some(*last_k);
                         }
                         on_verified_chunk(verified)?;
@@ -479,6 +626,14 @@ where
         }
     }
 
+    // Defence in depth beyond the per-subtree rebuild: the records, joined canonically, must
+    // reproduce the opened base root (rejects a non-canonical tree under a forged commitment).
+    if joined.finish()? != Some((op.base_root, op.base_count, op.base_bytes)) {
+        return Err(EpmtError::Snapshot(
+            "recovered records do not rebuild the opened base root",
+        ));
+    }
+
     Ok((
         op,
         exp_rpcs,
@@ -490,6 +645,9 @@ where
     ))
 }
 
+/// Spec Section 9.6 snapshot sync with default local limits. `expected_base_block_hash` is the
+/// pruning point `P` the opening must name (step 1 says MUST, so it is not optional here).
+#[allow(clippy::too_many_arguments)]
 pub fn snapshot_sync(
     header_commitment: &Hash32,
     parent_blue_score: u64,
@@ -498,6 +656,7 @@ pub fn snapshot_sync(
     count_cap: u64,
     byte_cap: u64,
     expand_levels: usize,
+    expected_base_block_hash: &Hash32,
 ) -> Result<SnapshotStats> {
     snapshot_sync_bounded(
         header_commitment,
@@ -507,7 +666,7 @@ pub fn snapshot_sync(
         count_cap,
         byte_cap,
         expand_levels,
-        None,
+        Some(expected_base_block_hash),
         SnapshotBudget::default(),
     )
 }
@@ -711,4 +870,76 @@ where
         payload_bytes,
         faulted_peers: faulted,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Leaf hashes computed by `verify_records_chunk` on this thread.
+        pub(super) static LEAF_HASHES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn records(n: u8) -> Vec<(Key, Vec<u8>)> {
+        (0..n)
+            .map(|i| {
+                let e = kaspa_epmt_verify::encode_entry(i as u64 + 1, 1, false, 0, None, &[0x51; 34]);
+                ([i; KEY_LEN], e)
+            })
+            .collect()
+    }
+
+    /// The root a chunk of `recs` rebuilds to, so a test can offer a chunk whose hash is right.
+    fn chunk_root(recs: &[(Key, Vec<u8>)]) -> Hash48 {
+        let leaves: Vec<_> = recs
+            .iter()
+            .map(|(k, e)| {
+                let lh = compute_leaf_hash(k, e, None, Phase::Unmetered).unwrap();
+                make_leaf_from_hash(*k, e.len() as u32, lh)
+            })
+            .collect();
+        build_from_sorted_leaves(&leaves, None, Phase::Unmetered).unwrap().unwrap().hash()
+    }
+
+    #[test]
+    fn records_chunk_refuses_an_entry_that_is_not_valid_before_any_hashing() {
+        let ok = records(6);
+        let b = |r: &[(Key, Vec<u8>)]| r.iter().map(|(_, e)| e.len() as u64).sum::<u64>();
+        // Honest chunk is accepted.
+        assert!(verify_records_chunk(ok.clone(), chunk_root(&ok), 6, b(&ok), None).is_ok());
+        let mut bad_version = ok[2].1.clone();
+        bad_version[0] = 0x02;
+        let mut reserved = ok[2].1.clone();
+        reserved[1] |= 0x80;
+        let mut short_cov = ok[2].1[..30].to_vec();
+        short_cov[1] |= 0x02;
+        for bad in [bad_version, reserved, short_cov, vec![0x01; 5], vec![]] {
+            let mut recs = ok.clone();
+            recs[2].1 = bad;
+            // The chunk's hash is right for these records, so only the entry check can refuse it.
+            let root = chunk_root(&recs);
+            LEAF_HASHES.with(|n| n.set(0));
+            let err = verify_records_chunk(recs.clone(), root, 6, b(&recs), None).err();
+            assert!(matches!(err, Some(EpmtError::InvalidEntry(_))), "{err:?}");
+            assert_eq!(LEAF_HASHES.with(|n| n.get()), 0);
+        }
+    }
+
+    #[test]
+    fn records_chunk_sizes_are_checked_before_any_hashing() {
+        let recs = records(8);
+        let b: u64 = recs.iter().map(|(_, e)| e.len() as u64).sum();
+        let h = [0u8; 48];
+        for (c, b, prev) in [(8, b + 1, None), (7, b, None), (8, b, Some([5u8; KEY_LEN]))] {
+            LEAF_HASHES.with(|n| n.set(0));
+            assert!(verify_records_chunk(recs.clone(), h, c, b, prev).is_err());
+            assert_eq!(LEAF_HASHES.with(|n| n.get()), 0);
+        }
+        // Sizes match: the records are hashed, and the wrong root is then caught.
+        LEAF_HASHES.with(|n| n.set(0));
+        assert!(verify_records_chunk(recs, h, 8, b, None).is_err());
+        assert_eq!(LEAF_HASHES.with(|n| n.get()), 8);
+    }
 }

@@ -258,6 +258,9 @@ pub fn build_pmt_from_map(
     meter: Option<&Meter>,
     phase: Phase,
 ) -> Result<Option<Arc<TreeNode>>> {
+    for e in utxos.values() {
+        kaspa_epmt_verify::validate_entry(e)?;
+    }
     let entries: Vec<(Key, &[u8])> = utxos.iter().map(|(k, e)| (*k, e.as_slice())).collect();
     let leaves: Result<Vec<Arc<TreeNode>>> = if entries.len() >= PARALLEL_THRESHOLD {
         entries

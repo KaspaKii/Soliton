@@ -11,8 +11,8 @@ export type EpochConfig = bigint | number | readonly EpochSegment[] | BigUint64A
 export interface EpmtWasmModule {
   carried_parent_blue_scores_wasm(carrierBlueScore: bigint, ghostdagK: bigint, epochWidth: bigint): BigUint64Array;
   carried_parent_blue_scores_sched_wasm(carrierBlueScore: bigint, ghostdagK: bigint, scheduleFlat: BigUint64Array): BigUint64Array;
-  verify_opening_wasm(opening: Uint8Array, headerCommitment: Uint8Array, parentBlueScore: bigint, epochWidth: bigint): string;
-  verify_opening_sched_wasm(opening: Uint8Array, headerCommitment: Uint8Array, parentBlueScore: bigint, scheduleFlat: BigUint64Array): string;
+  verify_opening_wasm(opening: Uint8Array, headerCommitment: Uint8Array, parentBlueScore: bigint, epochWidth: bigint, expectedBaseBlockHash: Uint8Array): string;
+  verify_opening_sched_wasm(opening: Uint8Array, headerCommitment: Uint8Array, parentBlueScore: bigint, scheduleFlat: BigUint64Array, expectedBaseBlockHash: Uint8Array): string;
   verify_proof_wasm(headerCommitment: Uint8Array, parentBlueScore: bigint, epochWidth: bigint, key: Uint8Array, proof: Uint8Array): string;
   verify_proof_sched_wasm(headerCommitment: Uint8Array, parentBlueScore: bigint, scheduleFlat: BigUint64Array, key: Uint8Array, proof: Uint8Array): string;
   verify_batch_proof_wasm(headerCommitment: Uint8Array, parentBlueScore: bigint, epochWidth: bigint, keysConcat: Uint8Array, proof: Uint8Array): string;
@@ -60,7 +60,7 @@ export interface CarriedDeltaEventResult {
 
 export function hexToBytes(hex: string): Uint8Array;
 export function bytesToHex(bytes: Uint8Array): string;
-export function makeOutpointKey(txidHex: string, index: number): Uint8Array;
+export function makeOutpointKey(txidHex: string, index: number | bigint): Uint8Array;
 export function encodeScheduleFlat(segments: readonly EpochSegment[]): BigUint64Array;
 
 export function carriedParentCandidates(
@@ -78,6 +78,8 @@ export function verifyCarriedOpening(
     carrierBlueScore: bigint | number;
     ghostdagK: bigint | number;
     epochConfig: EpochConfig;
+    /** The base block being synced to (the pruning point, Spec Section 9.6 step 1). */
+    expectedBaseBlockHash: BytesLike;
   },
 ): CarriedOpeningResult;
 

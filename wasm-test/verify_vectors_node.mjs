@@ -55,7 +55,8 @@ for (const blk of v.blocks) {
       hexToBytes(blk.expected_epoch_opening),
       hexToBytes(blk.expected_utxo_commitment),
       BigInt(blk.blue_score),
-      ew
+      ew,
+      hexToBytes(blk.expected_base_block_hash)
     )
   );
   assert.equal(op.valid, true);
@@ -64,6 +65,18 @@ for (const blk of v.blocks) {
   assert.equal(op.base_bytes, blk.expected_base_bytes);
   assert.equal(op.base_block_hash, blk.expected_base_block_hash);
   assert.equal(op.base_blue_score, blk.expected_base_blue_score);
+}
+
+// 1b. The expected base block is required and must match (Spec Section 9.6 step 1).
+{
+  const blk = v.blocks[v.blocks.length - 1];
+  const args = [hexToBytes(blk.expected_epoch_opening), hexToBytes(blk.expected_utxo_commitment), BigInt(blk.blue_score)];
+  const wrong = hexToBytes(blk.expected_base_block_hash);
+  wrong[0] ^= 1;
+  assert.throws(() => wasm.verify_opening_wasm(...args, ew, wrong), /base_block_hash mismatch/);
+  assert.throws(() => wasm.verify_opening_wasm(...args, ew, new Uint8Array(31)), /expected_base_block_hash must be 32 bytes/);
+  assert.throws(() => wasm.verify_opening_wasm(...args, ew));
+  assert.throws(() => wasm.verify_opening_sched_wasm(...args, BigUint64Array.from([0n, 0n, ew]), wrong), /base_block_hash mismatch/);
 }
 
 // 2. Verify all 5 single-key base proofs via verify_proof_wasm
@@ -149,7 +162,7 @@ const sv = JSON.parse(
 );
 assert.equal(sv.spec_version, "2.4");
 const sched = BigUint64Array.from(sv.schedule.flat().map(BigInt));
-assert.throws(() => wasm.verify_opening_sched_wasm(new Uint8Array(196), new Uint8Array(32), 0n, sched.subarray(0, 4)), "malformed schedule must reject");
+assert.throws(() => wasm.verify_opening_sched_wasm(new Uint8Array(196), new Uint8Array(32), 0n, sched.subarray(0, 4), new Uint8Array(32)), "malformed schedule must reject");
 
 for (const blk of sv.blocks) {
   const op = JSON.parse(
@@ -157,7 +170,8 @@ for (const blk of sv.blocks) {
       hexToBytes(blk.expected_epoch_opening),
       hexToBytes(blk.expected_utxo_commitment),
       BigInt(blk.blue_score),
-      sched
+      sched,
+      hexToBytes(blk.expected_base_block_hash)
     )
   );
   assert.equal(op.base_root, blk.expected_base_root);
@@ -225,7 +239,9 @@ for (const c of lv.carriers) {
   assert.deepEqual(cands, c.candidate_parent_blue_scores.map(BigInt), `carrier ${c.carrier_blue_score}`);
   const ok = cands.filter((pbs) => {
     try {
-      wasm.verify_opening_wasm(hexToBytes(c.carried_epoch_opening), hexToBytes(c.carried_utxo_commitment), pbs, lew);
+      // The opening's own base block (bytes 60..92) stands in for the pruning point here.
+      const op = hexToBytes(c.carried_epoch_opening);
+      wasm.verify_opening_wasm(op, hexToBytes(c.carried_utxo_commitment), pbs, lew, op.slice(60, 92));
       return true;
     } catch {
       return false;

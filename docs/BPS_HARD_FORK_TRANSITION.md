@@ -53,6 +53,7 @@ SegmentParams_j = { start_blue_score: B_j, epoch_width: E_j, ghostdag_k: k_j, fi
 4. $E_j > k_j + 1$ (`WidthNotAboveK`).
 5. $F_j \ne 0$ and $E_j \mid F_j$ (`WidthNotDividingFinality`).
 6. $E_{j+1} > k_j + 1$ (`NextWidthNotAboveK`).
+7. $E_j > k_{j+1} + 1$ (`PrevWidthNotAboveK`): the same bound with the new $k$, for the lag window in which the old width is still in force while the larger $k$ already applies.
 
 and derives the starting epoch index uniquely as:
 ```text
@@ -69,10 +70,10 @@ epoch_id(b) = e_j + (b - B_j) / E_j
 For the single-segment schedule `[(0, 0, E)]`, `epoch_id(b) == b / E`, so single-segment chains match Spec v2.4 byte for byte. By construction $e_j \le B_j$, hence `epoch_id(b) <= b`: the lookup cannot overflow or divide by zero.
 
 ### Properties Preserved Across the Hard Fork
-1. **Contiguous epochs, $\Delta e \in \{0, 1\}$:** Let $p < B_{j+1} \le b$ be a selected-chain parent and child with $b - p \le k + 1$, where $k$ is the $k$ in force at the crossing. Then $b - B_{j+1} < k + 1 < E_{j+1}$ gives `epoch_id(b) = e_{j+1}`, and $p > B_{j+1} - E_j$ (from $E_j > k + 1$) gives `epoch_id(p) = e_{j+1} - 1`. So the crossing block opens epoch $e_{j+1}$ with $\Delta e = 1$. Rules 4 and 6 give exactly this when the crossing happens under $k_j$; section 4 covers the case where the larger $k$ is already in force.
+1. **Contiguous epochs, $\Delta e \in \{0, 1\}$:** Let $p < B_{j+1} \le b$ be a selected-chain parent and child with $b - p \le k + 1$, where $k$ is the $k$ in force at the crossing. Then $b - B_{j+1} < k + 1 < E_{j+1}$ gives `epoch_id(b) = e_{j+1}`, and $p > B_{j+1} - E_j$ (from $E_j > k + 1$) gives `epoch_id(p) = e_{j+1} - 1`. So the crossing block opens epoch $e_{j+1}$ with $\Delta e = 1$. Rules 4 and 6 give exactly this when the crossing happens under $k_j$; rule 7 gives it when the larger $k_{j+1}$ is already in force ($p > B_{j+1} - E_j$ from $E_j > k_{j+1} + 1$); section 4 covers the activation trigger.
 2. **No pipeline stall or special-case flush (implemented and tested):** The block that crosses $B_{j+1}$ is a normal epoch-opening block $O_{e_{j+1}}$: `delta_prev` from epoch $e_{j+1} - 1$ (already folded asynchronously) swaps into `base_tree`, and `delta_curr` (the old-width epoch $e_{j+1} - 1$ blocks plus the opening block) promotes to `delta_prev` and folds in the background during epoch $e_{j+1}$.
 3. **Stateless proof verification (implemented):** `verify_proof_with_schedule`, `verify_batch_proof_with_schedule`, `verify_delta_event_proof_with_schedule` and `verify_opening_bytes_with_schedule` replace `parent_blue_score / epoch_width` with `schedule.epoch_id(parent_blue_score)` (and the delta verifier maps the event block's blue score the same way, so a `DeltaPrev` block can sit in an epoch of a different width from the header). The scalar functions remain and behave as before.
-4. **Undo journal continuity (tested):** Because `epoch_id` stays contiguous (`..., e_{j+1} - 1, e_{j+1}, e_{j+1} + 1, ...`) and the undo journal and engine checkpoints are keyed by `epoch_id` only, `HybridPmt`'s inverse-op undo journal handles reorgs that cross the boundary without changes to its logic.
+4. **Undo journal continuity (tested):** Because `epoch_id` stays contiguous (`..., e_{j+1} - 1, e_{j+1}, e_{j+1} + 1, ...`) and the undo journal and engine checkpoints are keyed by `epoch_id` only (the rewind window is W = 8 epochs from the tip), `HybridPmt`'s inverse-op undo journal handles reorgs that cross the boundary without changes to its logic.
 
 ## 4. Activation Trigger: DAA Score vs Blue Score
 

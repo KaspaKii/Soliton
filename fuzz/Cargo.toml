@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 kaspa-epmt = { path = "../crates/kaspa-epmt" }
+kaspa-epmt-verify = { path = "../crates/kaspa-epmt-verify" }
 
 [[bin]]
 name = "decode_entry"
@@ -50,6 +51,24 @@ doc = false
 [[bin]]
 name = "verify_batch_proof"
 path = "fuzz_targets/verify_batch_proof.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "snapshot_sync"
+path = "fuzz_targets/snapshot_sync.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "epoch_schedule"
+path = "fuzz_targets/epoch_schedule.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "carried_opening"
+path = "fuzz_targets/carried_opening.rs"
 test = false
 doc = false
 

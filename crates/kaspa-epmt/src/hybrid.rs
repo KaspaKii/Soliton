@@ -13,8 +13,9 @@ use crate::hash::{
 };
 use crate::mmr::MmrState;
 use crate::state::{
-    catch_fold_panic, compute_epoch_anchor, compute_header_commitment, encode_delta_spill_record,
-    fold_pool, hash_block_diff_slices, net_delta_log, DeltaChunk, SpillPartition,
+    catch_fold_panic, collect_delta_chunks, compute_epoch_anchor, compute_header_commitment,
+    decode_spill_record, encode_delta_spill_record, fold_pool, for_each_spill_record,
+    hash_block_diff_slices, net_delta_log, DeltaChunk, SpillDigest, SpillPartition,
 };
 use crate::tree::{
     compute_base_id_from_triple, verify_page_integrity_in_bucket, FoldOp, TopNode,
@@ -48,20 +49,149 @@ pub struct CommitExtras {
     pub delete_undo: Option<u64>,
 }
 
-/// Cold-reopen anchor record: `base_block_hash[32] || base_blue_score[8] || base_id[48] ||
-/// pin_depth[2]` (90 bytes, see `HybridEpmtEngine::with_persisted_anchor_meta`).
-fn encode_anchor(
-    base_block_hash: &Hash32,
-    base_blue_score: u64,
-    base_id: &Hash48,
-    pin_depth: u16,
-) -> [u8; 90] {
-    let mut buf = [0u8; 90];
-    buf[0..32].copy_from_slice(base_block_hash);
-    buf[32..40].copy_from_slice(&base_blue_score.to_le_bytes());
-    buf[40..88].copy_from_slice(base_id);
-    buf[88..90].copy_from_slice(&pin_depth.to_le_bytes());
-    buf
+/// Version byte that starts every cold-reopen anchor record this crate writes.
+const ANCHOR_VERSION: u8 = 2;
+
+/// Cold-reopen anchor record, written in the same atomic final write as the epoch commit that
+/// leaves its state in the store (see `HybridEpmtEngine::with_persisted_anchor_meta`):
+/// `version[1] = 2 || block_hash[32] || blue_score[8] || base_id[48] || pin_depth[2] ||
+/// params_digest[32]` (123 bytes).
+///
+/// The store's pages hold the post-state of `block_hash`, which is an epoch opening block (or the
+/// block an engine was built at). With the two-epoch pipeline that state is the committed base
+/// of the next epoch, not of the epoch that block opens, so a reopen does not resume at this
+/// block directly: [`HybridEpmtEngine::resume`] steps the pages back to an earlier opening block
+/// with the undo journal and the caller replays from there. `params_digest`
+/// ([`engine_params_digest`]) binds the epoch schedule, GHOSTDAG k and finality depth the store
+/// was written under, so a store is never reopened under other parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistedAnchor {
+    pub block_hash: Hash32,
+    pub blue_score: u64,
+    pub base_id: Hash48,
+    pub pin_depth: u16,
+    pub params_digest: Hash32,
+}
+
+impl PersistedAnchor {
+    pub const LEN: usize = 123;
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut buf = [0u8; Self::LEN];
+        buf[0] = ANCHOR_VERSION;
+        buf[1..33].copy_from_slice(&self.block_hash);
+        buf[33..41].copy_from_slice(&self.blue_score.to_le_bytes());
+        buf[41..89].copy_from_slice(&self.base_id);
+        buf[89..91].copy_from_slice(&self.pin_depth.to_le_bytes());
+        buf[91..123].copy_from_slice(&self.params_digest);
+        buf
+    }
+
+    /// Decodes a record written by [`PersistedAnchor::encode`]. Returns `None` for any other
+    /// length or version, including the 90-byte records of earlier releases, which carry no
+    /// parameters and are therefore never reopened.
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() != Self::LEN || raw[0] != ANCHOR_VERSION {
+            return None;
+        }
+        Some(Self {
+            block_hash: raw[1..33].try_into().ok()?,
+            blue_score: u64::from_le_bytes(raw[33..41].try_into().ok()?),
+            base_id: raw[41..89].try_into().ok()?,
+            pin_depth: u16::from_le_bytes([raw[89], raw[90]]),
+            params_digest: raw[91..123].try_into().ok()?,
+        })
+    }
+}
+
+/// Digest of the engine parameters a store is written under: every schedule segment's start
+/// blue score, epoch width, GHOSTDAG k and finality depth. A single-segment engine
+/// (`HybridEpmtEngine::from_hybrid`) has the one segment `(0, E, k, finality_depth)`.
+pub fn engine_params_digest(segments: &[SegmentParams]) -> Hash32 {
+    let mut buf = Vec::with_capacity(segments.len() * 32);
+    for s in segments {
+        for v in [
+            s.start_blue_score,
+            s.epoch_width,
+            s.ghostdag_k,
+            s.finality_depth,
+        ] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    kaspa_epmt_verify::h32(b"EPMT-engine-par", &buf)
+}
+
+/// Epochs below the sink's epoch at which a node builds or resumes its engine. Built at the
+/// opening block of epoch `e - 3` and replayed to a sink in epoch `e`, an engine holds exact
+/// checkpoints at the opening blocks of epochs `e - 2 ..= e`, so a reorg whose split lies up to
+/// `E + 1` blue scores below the sink rewinds without a rebuild.
+pub const RESUME_EPOCHS_BELOW_SINK: u64 = 3;
+
+/// Picks the epoch `t` whose opening block a reopened store resumes at, for a sink in epoch
+/// `sink_epoch` and a store anchored in epoch `anchor_epoch` whose journal reaches down to
+/// `floor` ([`HybridPmt::resume_floor`]): as close to `sink_epoch - RESUME_EPOCHS_BELOW_SINK`
+/// as the journal allows, never above the anchor. Returns `None` when no such epoch lies below
+/// the sink's epoch (the engine would not be exact at the sink; rebuild instead), except at epoch
+/// 0, whose opening block is the chain's first block.
+pub fn resume_epoch(sink_epoch: u64, anchor_epoch: u64, floor: u64) -> Option<u64> {
+    let t = sink_epoch
+        .saturating_sub(RESUME_EPOCHS_BELOW_SINK)
+        .max(floor)
+        .min(anchor_epoch);
+    (t < sink_epoch || t == 0).then_some(t)
+}
+
+/// Steps a UTXO set back along the selected chain: feed it the diffs of the chain blocks above
+/// the target block, newest first (`undo_block`), then `apply` it to the sink's set to get the
+/// set after the target block. This is how a node builds its engine at an opening block below
+/// its sink (see [`HybridEpmtEngine::as_resume_point`]). Memory follows the number of distinct
+/// keys the stepped-back blocks touch.
+#[derive(Debug, Default, Clone)]
+pub struct UtxoStepBack {
+    /// Key -> entry after the target block (`None`: absent), for every key a stepped-back block
+    /// touched. The oldest block fed in decides, so later calls overwrite earlier ones.
+    changes: HashMap<Key, Option<Vec<u8>>>,
+}
+
+impl UtxoStepBack {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Undoes one chain block whose diff added `added` and removed `removed` (with the entries
+    /// it removed). Call for each block from the sink down to, but not including, the target.
+    pub fn undo_block<A, R, E>(&mut self, added: A, removed: R)
+    where
+        A: IntoIterator<Item = Key>,
+        R: IntoIterator<Item = (Key, E)>,
+        E: AsRef<[u8]>,
+    {
+        for k in added {
+            self.changes.insert(k, None);
+        }
+        for (k, e) in removed {
+            self.changes.insert(k, Some(e.as_ref().to_vec()));
+        }
+    }
+
+    /// The set after the target block, from the sink's set.
+    pub fn apply<I, E>(self, sink_set: I) -> impl Iterator<Item = (Key, Vec<u8>)>
+    where
+        I: IntoIterator<Item = (Key, E)>,
+        E: AsRef<[u8]>,
+    {
+        let changes = self.changes;
+        let restored: Vec<(Key, Vec<u8>)> = changes
+            .iter()
+            .filter_map(|(k, v)| v.as_ref().map(|e| (*k, e.clone())))
+            .collect();
+        sink_set
+            .into_iter()
+            .filter(move |(k, _)| !changes.contains_key(k))
+            .map(|(k, e)| (k, e.as_ref().to_vec()))
+            .chain(restored)
+    }
 }
 
 /// The block whose post-state a commit leaves in the store, for the anchor record under `key`.
@@ -70,6 +200,7 @@ struct AnchorSpec {
     key: Vec<u8>,
     base_block_hash: Hash32,
     base_blue_score: u64,
+    params_digest: Hash32,
 }
 
 /// What an epoch commit does with the cold-reopen anchor record.
@@ -1868,6 +1999,9 @@ pub struct HybridPmt<S: SubtreeStore> {
     pub store: S,
     pub max_undo_epochs: u64,
     last_folded_epoch: Option<u64>,
+    /// Undo records kept behind the newest fold, when an engine needs more than
+    /// `max_undo_epochs` (see `HybridEpmtEngine`); `None` keeps `max_undo_epochs`.
+    undo_retention_epochs: Option<u64>,
 }
 
 impl<S: SubtreeStore> HybridPmt<S> {
@@ -1877,6 +2011,7 @@ impl<S: SubtreeStore> HybridPmt<S> {
             store,
             max_undo_epochs: DEFAULT_MAX_UNDO_EPOCHS,
             last_folded_epoch: None,
+            undo_retention_epochs: None,
         })
     }
 
@@ -1888,6 +2023,9 @@ impl<S: SubtreeStore> HybridPmt<S> {
         phase: Phase,
     ) -> Result<Self> {
         let mut hyb = Self::new(pin_depth, store)?;
+        for e in utxos.values() {
+            kaspa_epmt_verify::validate_entry(e)?;
+        }
         if utxos.is_empty() {
             hyb.last_folded_epoch = Some(0);
             return Ok(hyb);
@@ -1952,6 +2090,7 @@ impl<S: SubtreeStore> HybridPmt<S> {
                     let mut hashes = [[0u8; 48]; 64];
                     let len = chunk.len();
                     for (slot, (k, e)) in pairs[..len].iter_mut().zip(chunk.iter()) {
+                        kaspa_epmt_verify::validate_entry(e.as_ref())?;
                         *slot = (*k, e.as_ref());
                     }
                     crate::hash::compute_leaf_hashes_into(
@@ -2193,6 +2332,54 @@ impl<S: SubtreeStore> HybridPmt<S> {
         self.top.root_triple()
     }
 
+    fn undo_retention(&self) -> u64 {
+        self.undo_retention_epochs.unwrap_or(self.max_undo_epochs)
+    }
+
+    /// `true` when `key` is a leaf of the committed tree (one page read).
+    pub fn contains_key(&self, key: &Key) -> Result<bool> {
+        let Some(page) = self
+            .store
+            .get_page_pinned(top_bits(key, self.top.pin_depth))?
+        else {
+            return Ok(false);
+        };
+        let mut nodes = Vec::new();
+        let mut idx = deserialize_into_arena(page.as_ref(), &mut nodes)?;
+        loop {
+            match nodes[idx as usize] {
+                PageNode::Leaf { key: k, .. } => return Ok(&k == key),
+                PageNode::Internal { d, left, right, .. } => {
+                    idx = if get_bit(key, d) == 0 { left } else { right };
+                }
+            }
+        }
+    }
+
+    /// The lowest epoch `t` whose opening block's post-state the pages can be stepped back to,
+    /// for a store whose anchor block lies in epoch `anchor_epoch`. The pages hold the result of
+    /// fold `anchor_epoch + 1`, and fold `m` produces the post-state of the opening block of
+    /// epoch `m - 1`, so reaching epoch `t` needs undo records `t + 2 ..= anchor_epoch + 1`.
+    /// Errors if the journal holds a record above `anchor_epoch + 1`, which no anchor written
+    /// with its commit can leave.
+    pub fn resume_floor(&self, anchor_epoch: u64) -> Result<u64> {
+        let ids: std::collections::BTreeSet<u64> =
+            self.store.undo_epoch_ids()?.into_iter().collect();
+        if ids
+            .last()
+            .is_some_and(|&m| m > anchor_epoch.saturating_add(1))
+        {
+            return Err(EpmtError::InvalidUndo(
+                "undo record above the anchor's epoch",
+            ));
+        }
+        let mut t = anchor_epoch;
+        while t > 0 && ids.contains(&(t + 1)) {
+            t -= 1;
+        }
+        Ok(t)
+    }
+
     pub fn batch_fold_epoch(
         &mut self,
         epoch_id: u64,
@@ -2243,7 +2430,7 @@ impl<S: SubtreeStore> HybridPmt<S> {
                 inverse_ops: Vec::new(),
             });
             let prune_before = if record_undo {
-                epoch_id.checked_sub(self.max_undo_epochs)
+                epoch_id.checked_sub(self.undo_retention())
             } else {
                 None
             };
@@ -2278,12 +2465,14 @@ impl<S: SubtreeStore> HybridPmt<S> {
                     None,
                     Phase::Unmetered,
                 )?;
-                let rec = encode_anchor(
-                    &a.base_block_hash,
-                    a.base_blue_score,
-                    &base_id,
-                    self.top.pin_depth,
-                );
+                let rec = PersistedAnchor {
+                    block_hash: a.base_block_hash,
+                    blue_score: a.base_blue_score,
+                    base_id,
+                    pin_depth: self.top.pin_depth,
+                    params_digest: a.params_digest,
+                }
+                .encode();
                 extras.meta.push((a.key.clone(), Some(rec.to_vec())));
             }
             AnchorWrite::Delete(key) => extras.meta.push((key.to_vec(), None)),
@@ -2468,7 +2657,7 @@ impl<S: SubtreeStore> HybridPmt<S> {
             None
         };
         let prune_before = if record_undo {
-            epoch_id.checked_sub(self.max_undo_epochs)
+            epoch_id.checked_sub(self.undo_retention())
         } else {
             None
         };
@@ -2547,16 +2736,19 @@ impl<S: SubtreeStore> HybridPmt<S> {
     /// `last_folded_epoch` is moved back after each applied undo. If a later epoch's fold or
     /// store call fails, a retry therefore resumes from the last fully rewound epoch.
     pub fn rewind_to_before(&mut self, target_epoch_id: u64) -> Result<(Hash48, u64, u64)> {
-        self.rewind_to_before_with(target_epoch_id, None)
+        self.rewind_to_before_with(target_epoch_id, None, true)
     }
 
     /// `rewind_to_before` that keeps the anchor record under `anchor.key` true to the store: each
     /// step drops its undo record in the same write as its pages, a step that leaves an
-    /// intermediate state deletes the anchor, and the last step writes `anchor`.
+    /// intermediate state deletes the anchor, and the last step writes `anchor` when
+    /// `put_final` is set (otherwise it deletes it too, for a caller that checks the result
+    /// before writing the anchor itself).
     fn rewind_to_before_with(
         &mut self,
         target_epoch_id: u64,
         anchor: Option<&AnchorSpec>,
+        put_final: bool,
     ) -> Result<(Hash48, u64, u64)> {
         let mut epochs = self.store.undo_epoch_ids()?;
         epochs.sort_unstable();
@@ -2615,7 +2807,7 @@ impl<S: SubtreeStore> HybridPmt<S> {
         for (i, undo) in to_apply.into_iter().enumerate() {
             let anchor_write = match anchor {
                 None => AnchorWrite::Keep,
-                Some(a) if i + 1 == steps => AnchorWrite::Put(a),
+                Some(a) if i + 1 == steps && put_final => AnchorWrite::Put(a),
                 Some(a) => AnchorWrite::Delete(&a.key),
             };
             self.fold_epoch_with(
@@ -2679,54 +2871,173 @@ impl DeltaFoldInput {
     ) -> Result<((Hash48, u64, u64), u64)> {
         match self {
             DeltaFoldInput::InMemory(tail) => {
-                let (ops, cancelled) = net_delta_log(tail.as_ref())?;
-                let triple = hyb.fold_epoch_with(epoch_id, &ops, meter, phase, true, anchor, None)?;
-                Ok((triple, cancelled))
+                let folded = net_delta_log(tail.as_ref()).and_then(|(ops, cancelled)| {
+                    let triple =
+                        hyb.fold_epoch_with(epoch_id, &ops, meter, phase, true, anchor, None)?;
+                    Ok((triple, cancelled))
+                });
+                folded.map_err(|e| self.name_invalid_block(hyb, e))
             }
-            DeltaFoldInput::SpillFile(path) => {
-                hyb.fold_epoch_from_spill(epoch_id, path, meter, phase, anchor)
-            }
+            DeltaFoldInput::SpillFile(path) => hyb
+                .fold_epoch_from_spill(epoch_id, path, meter, phase, anchor)
+                .map_err(|e| self.name_invalid_block(hyb, e)),
+        }
+    }
+
+    /// Turns a fold error caused by a block diff that does not apply (`KeyAbsent`,
+    /// `KeyAlreadyLive`, `RecreatedSpentKey`) into `InvalidBlockDiff` naming the first such block
+    /// of this window, found by replaying the window's diffs in order against `hyb`, which a
+    /// failed fold leaves at its pre-fold state. Runs only on that error path. Any other error,
+    /// or a window in which no block can be named, is returned unchanged.
+    fn name_invalid_block<S: SubtreeStore>(&self, hyb: &HybridPmt<S>, err: EpmtError) -> EpmtError {
+        if !matches!(
+            err,
+            EpmtError::KeyAbsent | EpmtError::KeyAlreadyLive | EpmtError::RecreatedSpentKey
+        ) {
+            return err;
+        }
+        let mut live: HashMap<Key, bool> = HashMap::new();
+        let mut spent: std::collections::HashSet<Key> = std::collections::HashSet::new();
+        // Netting runs before the fold (Section 8.3), so a re-creation of a key removed earlier in
+        // the window (`RecreatedSpentKey`) is reported in preference to a fold failure
+        // (`KeyAbsent`, `KeyAlreadyLive`), whichever block holds the fold failure.
+        let mut found: Option<(Hash32, u64, EpmtError)> = None;
+        let mut recreated: Option<(Hash32, u64)> = None;
+        let mut check =
+            |block_hash: &Hash32, blue_score: u64, rems: &[Key], adds: &[Key]| -> Result<()> {
+                if recreated.is_some() {
+                    return Ok(());
+                }
+                let is_live = |k: &Key, live: &HashMap<Key, bool>| match live.get(k) {
+                    Some(&v) => Ok(v),
+                    None => hyb.contains_key(k),
+                };
+                for k in rems {
+                    if found.is_none() && !is_live(k, &live)? {
+                        found = Some((*block_hash, blue_score, EpmtError::KeyAbsent));
+                    }
+                    live.insert(*k, false);
+                    spent.insert(*k);
+                }
+                for k in adds {
+                    if spent.contains(k) {
+                        recreated = Some((*block_hash, blue_score));
+                        return Ok(());
+                    }
+                    if found.is_none() && is_live(k, &live)? {
+                        found = Some((*block_hash, blue_score, EpmtError::KeyAlreadyLive));
+                    }
+                    live.insert(*k, true);
+                }
+                Ok(())
+            };
+        let scanned = match self {
+            DeltaFoldInput::InMemory(tail) => collect_delta_chunks(tail.as_ref())
+                .into_iter()
+                .try_for_each(|c| {
+                    let adds: Vec<Key> = c.hashed_adds.iter().map(|a| a.key).collect();
+                    check(&c.block_hash, c.blue_score, &c.removals, &adds)
+                }),
+            DeltaFoldInput::SpillFile(path) => for_each_spill_record(path, &mut |h, bs, rec| {
+                let (rems, adds) = decode_spill_record(rec);
+                let adds: Vec<Key> = adds.iter().map(|a| a.key).collect();
+                check(h, bs, &rems, &adds)
+            }),
+        };
+        if let Some((block_hash, blue_score)) = recreated {
+            found = Some((block_hash, blue_score, EpmtError::RecreatedSpentKey));
+        }
+        match (scanned, found) {
+            (Ok(()), Some((block_hash, blue_score, reason))) => EpmtError::InvalidBlockDiff {
+                block_hash,
+                blue_score,
+                reason: Box::new(reason),
+            },
+            _ => err,
         }
     }
 }
 
-/// Writes spill record `rec` at byte `at` of `path` and trims the file to end right after it, so
-/// the file always ends at the engine's recorded length and a fold never reads bytes past it. On
-/// failure the file is cut back to `at` (best effort) and the caller keeps its old length; a
-/// later write at the same offset overwrites any torn bytes.
-fn write_spill_record_at(path: &Path, at: u64, rec: &[u8]) -> Result<()> {
-    let io_err =
-        |e: std::io::Error| EpmtError::Storage(format!("append delta spill {}: {e}", path.display()));
-    let mut f = std::fs::OpenOptions::new().write(true).open(path).map_err(io_err)?;
+/// Writes spill record `rec` at byte `at` of `path` followed by `trailer`, and trims the file to
+/// end right after them, so the file always ends at the engine's recorded length plus a trailer
+/// that covers exactly its records. On failure the file is cut back to `at` and `old_trailer` is
+/// put back (best effort) and the caller keeps its old length; a later write at the same offset
+/// overwrites any torn bytes.
+fn write_spill_record_at(
+    path: &Path,
+    at: u64,
+    rec: &[u8],
+    trailer: &[u8],
+    old_trailer: &[u8],
+) -> Result<()> {
+    let io_err = |e: std::io::Error| {
+        EpmtError::Storage(format!("append delta spill {}: {e}", path.display()))
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(io_err)?;
     let written = f
         .seek(SeekFrom::Start(at))
         .and_then(|_| f.write_all(rec))
-        .and_then(|_| f.set_len(at + rec.len() as u64));
+        .and_then(|_| f.write_all(trailer))
+        .and_then(|_| f.set_len(at + (rec.len() + trailer.len()) as u64));
     if let Err(e) = written {
-        let _ = f.set_len(at);
+        let _ = restore_spill_end(&mut f, at, old_trailer);
         return Err(io_err(e));
     }
     Ok(())
 }
 
-/// Creates spill file `path` holding `chunks` then `rec`, and returns its length. On failure the
-/// partial file is removed.
-fn create_spill_file(path: &Path, chunks: &[&Arc<DeltaChunk>], rec: &[u8]) -> Result<u64> {
+/// Cuts an open spill file back to `len` record bytes followed by `trailer`.
+fn restore_spill_end(f: &mut std::fs::File, len: u64, trailer: &[u8]) -> std::io::Result<()> {
+    f.set_len(len)?;
+    f.seek(SeekFrom::Start(len))?;
+    f.write_all(trailer)
+}
+
+/// Cuts spill file `path` back to `len` record bytes followed by the trailer of `digest`.
+fn truncate_spill_file(path: &Path, len: u64, digest: &SpillDigest) -> Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|mut f| restore_spill_end(&mut f, len, &digest.trailer()))
+        .map_err(|e| EpmtError::Storage(format!("truncate delta spill {}: {e}", path.display())))
+}
+
+/// Creates spill file `path` holding `chunks` then `rec`, and returns its record length and
+/// digest (the file ends with the digest's trailer). On failure the partial file is removed.
+fn create_spill_file(
+    path: &Path,
+    chunks: &[&Arc<DeltaChunk>],
+    rec: &[u8],
+) -> Result<(u64, SpillDigest)> {
+    let mut digest = SpillDigest::new();
     let written = (|| -> std::io::Result<u64> {
         let mut f = std::fs::File::create(path)?;
         let mut len = 0u64;
         for c in chunks {
-            let r = encode_delta_spill_record(&c.removals, &c.hashed_adds);
+            let r =
+                encode_delta_spill_record(&c.block_hash, c.blue_score, &c.removals, &c.hashed_adds);
             f.write_all(&r)?;
+            digest.push(&r);
             len += r.len() as u64;
         }
         f.write_all(rec)?;
+        digest.push(rec);
+        f.write_all(&digest.trailer())?;
         Ok(len + rec.len() as u64)
     })();
-    written.map_err(|e| {
-        let _ = std::fs::remove_file(path);
-        EpmtError::Storage(format!("write delta spill {}: {e}", path.display()))
-    })
+    match written {
+        Ok(len) => Ok((len, digest)),
+        Err(e) => {
+            let _ = std::fs::remove_file(path);
+            Err(EpmtError::Storage(format!(
+                "write delta spill {}: {e}",
+                path.display()
+            )))
+        }
+    }
 }
 
 /// Spill-file change made while staging an epoch boundary, undone if the boundary fold fails.
@@ -2829,6 +3140,7 @@ struct IntraEpochCheckpoint {
     delta_curr_gross_mutations: u64,
     delta_curr_in_ram_bytes: usize,
     delta_curr_spill_len: u64,
+    delta_curr_spill_digest: SpillDigest,
     utxo_commitment: Hash32,
 }
 
@@ -2855,7 +3167,14 @@ pub struct HybridEpmtEngine<S: SubtreeStore + 'static> {
     delta_curr_spill_path: Option<PathBuf>,
     delta_curr_spill_len: u64,
     delta_prev_spill_path: Option<PathBuf>,
+    delta_curr_spill_digest: SpillDigest,
     anchor_meta_key: Option<Vec<u8>>,
+    /// [`engine_params_digest`] of the parameters this engine runs under, written into anchors.
+    params_digest: Hash32,
+    /// Construction epoch of an engine built as a resume point (see `as_resume_point`).
+    resume_epoch: Option<u64>,
+    /// Error of a failed background fold; every later call returns it.
+    fold_failure: Option<EpmtError>,
     base_triple_cache: (Hash48, u64, u64),
     pub base_block_hash: Hash32,
     pub base_blue_score: u64,
@@ -2906,6 +3225,7 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
             delta_curr_gross_mutations: self.delta_curr_gross_mutations,
             delta_curr_in_ram_bytes: self.delta_curr_in_ram_bytes,
             delta_curr_spill_len: self.delta_curr_spill_len,
+            delta_curr_spill_digest: self.delta_curr_spill_digest.clone(),
             utxo_commitment: self.utxo_commitment,
         }
     }
@@ -2930,18 +3250,20 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
     ) -> Result<Self> {
         validate_epoch_width(epoch_width, ghostdag_k, finality_depth)?;
         let schedule = EpochSchedule::single(epoch_width)?;
+        let segment = SegmentParams {
+            start_blue_score: 0,
+            epoch_width,
+            ghostdag_k,
+            finality_depth,
+        };
         Self::from_hybrid_inner(
             hyb,
             genesis_block_hash,
             blue_score,
             schedule,
-            SegmentParams {
-                start_blue_score: 0,
-                epoch_width,
-                ghostdag_k,
-                finality_depth,
-            },
+            segment,
             meter,
+            engine_params_digest(&[segment]),
         )
     }
 
@@ -2955,19 +3277,127 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
         meter: Option<&Meter>,
     ) -> Result<Self> {
         let (schedule, at) = schedule_from_params(segments, blue_score)?;
-        Self::from_hybrid_inner(hyb, genesis_block_hash, blue_score, schedule, at, meter)
+        let digest = engine_params_digest(segments);
+        Self::from_hybrid_inner(
+            hyb,
+            genesis_block_hash,
+            blue_score,
+            schedule,
+            at,
+            meter,
+            digest,
+        )
     }
 
+    /// Resumes an engine from a store reopened at its persisted anchor
+    /// (`HybridPmt::reopen_from_store` with `Some(&anchor.base_id)`).
+    ///
+    /// `(opening_hash, opening_blue_score)` is the opening block `O_t` of an epoch `t` at or below
+    /// the anchor's epoch `a`, on the anchor block's selected chain (the anchor block itself when
+    /// `t == a`). The pages are stepped back to the post-state of `O_t` with undo records
+    /// `t + 2 ..= a + 1` (see [`HybridPmt::resume_floor`]), the anchor is rewritten for `O_t` in
+    /// the same write, and the engine starts at `O_t` as a resume point (`as_resume_point`). The
+    /// caller then replays every selected-chain block after `O_t`; commitments equal those of a
+    /// node running since activation from the opening block of epoch `t + 1` on, so a caller
+    /// serving commitments at a sink in epoch `e` picks `t < e`.
+    ///
+    /// Refuses a store written under other parameters (`segments` digest), another pin depth, or
+    /// whose journal does not reach epoch `t`.
+    pub fn resume(
+        mut hyb: HybridPmt<S>,
+        anchor: &PersistedAnchor,
+        opening_hash: Hash32,
+        opening_blue_score: u64,
+        segments: &[SegmentParams],
+        meta_key: impl Into<Vec<u8>>,
+    ) -> Result<Self> {
+        let digest = engine_params_digest(segments);
+        if anchor.params_digest != digest {
+            return Err(EpmtError::Storage(
+                "store was written under other epoch parameters; rebuild it".into(),
+            ));
+        }
+        if anchor.pin_depth != hyb.top.pin_depth {
+            return Err(EpmtError::Storage(format!(
+                "store anchor pin depth {} does not match its pages ({})",
+                anchor.pin_depth, hyb.top.pin_depth
+            )));
+        }
+        let (schedule, at) = schedule_from_params(segments, opening_blue_score)?;
+        let a = schedule.epoch_id(anchor.blue_score);
+        let t = schedule.epoch_id(opening_blue_score);
+        if t > a
+            || (t == a
+                && (opening_hash, opening_blue_score) != (anchor.block_hash, anchor.blue_score))
+        {
+            return Err(EpmtError::Storage(
+                "resume block is not an opening block at or below the store anchor".into(),
+            ));
+        }
+        let floor = hyb.resume_floor(a)?;
+        if t < floor {
+            return Err(EpmtError::UndoWindowUncovered {
+                target_epoch_id: t + 1,
+                earliest_available: Some(floor + 1),
+            });
+        }
+        let key = meta_key.into();
+        if t < a {
+            let spec = AnchorSpec {
+                key: key.clone(),
+                base_block_hash: opening_hash,
+                base_blue_score: opening_blue_score,
+                params_digest: digest,
+            };
+            hyb.rewind_to_before_with(t + 2, Some(&spec), true)?;
+        }
+        Self::from_hybrid_inner(
+            hyb,
+            opening_hash,
+            opening_blue_score,
+            schedule,
+            at,
+            None,
+            digest,
+        )?
+        .as_resume_point()
+        .with_persisted_anchor_meta(key)
+    }
+
+    /// Declares the construction state a resume point instead of the activation state: the
+    /// engine was built at an opening block `O_t` from that block's UTXO set, and the caller
+    /// replays the chain after it. Its commitments in epoch `t` are not those of a node running
+    /// since activation (that node's base is the previous opening block's state), so epoch `t`
+    /// is no rewind target, and its first boundary writes no undo record (a reopened store keeps
+    /// the record that produced `O_t`'s state; a fresh one has none). From the opening block of
+    /// epoch `t + 1` on, the engine equals one running since activation. Call it right after
+    /// construction.
+    pub fn as_resume_point(mut self) -> Self {
+        self.resume_epoch = Some(self.epoch_id);
+        self.epoch_checkpoints.remove(&self.epoch_id);
+        self
+    }
+
+    /// Epochs of engine checkpoints and undo records kept behind the tip: twice the rewind window
+    /// plus one, so a rewind of up to `max_undo_epochs` epochs is always possible from a tip
+    /// that is itself at most `max_undo_epochs` epochs below the highest epoch reached.
+    fn retained_epochs(&self) -> u64 {
+        self.max_undo_epochs.saturating_mul(2).saturating_add(1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn from_hybrid_inner(
-        hyb: HybridPmt<S>,
+        mut hyb: HybridPmt<S>,
         genesis_block_hash: Hash32,
         blue_score: u64,
         schedule: EpochSchedule,
         at: SegmentParams,
         meter: Option<&Meter>,
+        params_digest: Hash32,
     ) -> Result<Self> {
         let epoch_id = schedule.epoch_id(blue_score);
         let max_undo_epochs = hyb.max_undo_epochs;
+        hyb.undo_retention_epochs = Some(max_undo_epochs.saturating_mul(2).saturating_add(1));
         let base_triple_cache = hyb.root_triple();
         let base_id = compute_base_id_from_triple(
             &base_triple_cache.0,
@@ -3006,7 +3436,11 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
             delta_curr_spill_path: None,
             delta_curr_spill_len: 0,
             delta_prev_spill_path: None,
+            delta_curr_spill_digest: SpillDigest::new(),
             anchor_meta_key: None,
+            params_digest,
+            resume_epoch: None,
+            fold_failure: None,
             base_triple_cache,
             base_block_hash: genesis_block_hash,
             base_blue_score: blue_score,
@@ -3114,12 +3548,13 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
         Ok(self)
     }
 
-    /// Configures automatic persistence of the anchor of the base state held in the store
-    /// (`base_block_hash[32] || base_blue_score[8] || base_id[48] || pin_depth[2]`, 90 bytes)
-    /// under `meta_key`. Every fold commit, background folds included, writes the anchor of the
-    /// state it produces in the same atomic final write as its pages, undo record and `Clean`
-    /// marker, and rewinds do the same, so the store and its anchor never disagree after a crash.
-    /// Enables fast verified cold-reopen across node restarts.
+    /// Configures automatic persistence of a [`PersistedAnchor`] under `meta_key`, naming the
+    /// opening block whose post-state the store holds. Every fold commit, background folds
+    /// included, writes the anchor of the state it produces in the same atomic final write as its
+    /// pages, undo record and `Clean` marker. Rewinds delete it while they run and write it once
+    /// the rewound state is checked, so a store never holds an anchor that disagrees with it
+    /// after a crash. A background fold's state is the next epoch's base, so a reopen resumes
+    /// with [`HybridEpmtEngine::resume`], never directly at the anchor block.
     pub fn with_persisted_anchor_meta(mut self, meta_key: impl Into<Vec<u8>>) -> Result<Self> {
         let key = meta_key.into();
         self.anchor_meta_key = Some(key);
@@ -3134,12 +3569,14 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
         let Some(hyb) = self.hyb.as_mut() else {
             return Ok(());
         };
-        let buf = encode_anchor(
-            &self.base_block_hash,
-            self.base_blue_score,
-            &self.base_id,
-            hyb.top.pin_depth,
-        );
+        let buf = PersistedAnchor {
+            block_hash: self.base_block_hash,
+            blue_score: self.base_blue_score,
+            base_id: self.base_id,
+            pin_depth: hyb.top.pin_depth,
+            params_digest: self.params_digest,
+        }
+        .encode();
         hyb.store.put_meta(key, &buf)
     }
 
@@ -3150,6 +3587,7 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
             key: key.clone(),
             base_block_hash: block_hash,
             base_blue_score: blue_score,
+            params_digest: self.params_digest,
         })
     }
 
@@ -3185,13 +3623,16 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
     /// targeting an unopened future epoch, and returns the underlying `HybridPmt<S>` aligned to
     /// `self.base_triple()`.
     pub fn into_hybrid_at_base(mut self) -> Result<HybridPmt<S>> {
+        if let Some(e) = &self.fold_failure {
+            return Err(e.clone());
+        }
         if let Some(pending) = self.pending.take() {
             let target_ep = pending.target_epoch_id;
             let outcome = pending.wait();
             let mut hyb = outcome.hyb;
             let _ = outcome.result?;
             let anchor = self.anchor_spec(self.base_block_hash, self.base_blue_score);
-            hyb.rewind_to_before_with(target_ep, anchor.as_ref())?;
+            hyb.rewind_to_before_with(target_ep, anchor.as_ref(), true)?;
             return Ok(hyb);
         }
         Ok(self.hyb.take().expect("HybridEpmtEngine owns HybridPmt"))
@@ -3201,7 +3642,24 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
     /// checkpoint coverage, and rewinds both `HybridPmt<S>` and the engine's epoch metadata
     /// (`epoch_id`, `base_id`, `epoch_anchor`, `utxo_commitment`, and delta logs) to the opening
     /// state of `target_epoch_id - 1` (immediately before `target_epoch_id`).
+    ///
+    /// The window is `max_undo_epochs` epochs from the tip: a target below
+    /// `epoch_id - max_undo_epochs` returns `UndoWindowUncovered` and changes nothing, whatever
+    /// the journal still holds, so whether a reorg rewinds depends only on the tip and the target.
+    /// The rewound tree is checked against the checkpoint before the anchor is written; on a
+    /// mismatch the store is left without an anchor and the engine returns the error from then
+    /// on. A failed background fold's error is likewise returned by every later call.
     pub fn rewind_hybrid_to_before(&mut self, target_epoch_id: u64) -> Result<(Hash48, u64, u64)> {
+        if let Some(e) = &self.fold_failure {
+            return Err(e.clone());
+        }
+        let window_floor = self.epoch_id.saturating_sub(self.max_undo_epochs);
+        if target_epoch_id < window_floor {
+            return Err(EpmtError::UndoWindowUncovered {
+                target_epoch_id,
+                earliest_available: Some(window_floor),
+            });
+        }
         if let Some(pending) = self.pending.take() {
             let target_ep = pending.target_epoch_id;
             let outcome = pending.wait();
@@ -3212,12 +3670,19 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
                     // leave the engine without its `HybridPmt`. The store goes back to the
                     // engine's current base, and so does its anchor.
                     let anchor = self.anchor_spec(self.base_block_hash, self.base_blue_score);
-                    let rewound = hyb.rewind_to_before_with(target_ep, anchor.as_ref());
+                    let rewound = hyb.rewind_to_before_with(target_ep, anchor.as_ref(), false);
                     self.hyb = Some(hyb);
-                    rewound?;
+                    let triple = rewound?;
+                    self.finish_checked_rewind(
+                        triple,
+                        self.base_triple_cache,
+                        self.base_id,
+                        anchor,
+                    )?;
                 }
                 Err(e) => {
                     self.hyb = Some(hyb);
+                    self.fold_failure = Some(e.clone());
                     return Err(e);
                 }
             }
@@ -3246,15 +3711,8 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
             .hyb
             .as_mut()
             .expect("HybridEpmtEngine owns HybridPmt when idle");
-        let triple = hyb.rewind_to_before_with(target_epoch_id, anchor.as_ref())?;
-        let rebuilt_base_id =
-            compute_base_id_from_triple(&triple.0, triple.1, triple.2, None, Phase::Unmetered)?;
-        if triple != cp.base_triple_cache || rebuilt_base_id != cp.base_id {
-            return Err(EpmtError::BaseIdMismatch {
-                expected: cp.base_id,
-                actual: rebuilt_base_id,
-            });
-        }
+        let triple = hyb.rewind_to_before_with(target_epoch_id, anchor.as_ref(), false)?;
+        self.finish_checked_rewind(triple, cp.base_triple_cache, cp.base_id, anchor)?;
 
         let empty_mmr = MmrState::empty();
         self.epoch_id = cp.epoch_id;
@@ -3278,6 +3736,7 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
         self.delta_curr_gross_mutations = 0;
         self.delta_curr_in_ram_bytes = 0;
         self.delta_curr_spill_len = 0;
+        self.delta_curr_spill_digest = SpillDigest::new();
         self.epoch_anchor = cp.epoch_anchor;
         self.utxo_commitment = cp.utxo_commitment;
         self.cancelled_total = cp.cancelled_total;
@@ -3299,6 +3758,45 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
         Ok(triple)
     }
 
+    /// Checks a rewound tree's root `triple` against the base it must equal and then writes the
+    /// anchor of that base, which the rewind left deleted. A mismatch leaves the store without an
+    /// anchor (a reopen refuses it) and makes every later call return the error, because the
+    /// tree no longer matches the engine's metadata.
+    fn finish_checked_rewind(
+        &mut self,
+        triple: (Hash48, u64, u64),
+        expected_triple: (Hash48, u64, u64),
+        expected_base_id: Hash48,
+        anchor: Option<AnchorSpec>,
+    ) -> Result<()> {
+        let rebuilt_base_id =
+            compute_base_id_from_triple(&triple.0, triple.1, triple.2, None, Phase::Unmetered)?;
+        if triple != expected_triple || rebuilt_base_id != expected_base_id {
+            let e = EpmtError::BaseIdMismatch {
+                expected: expected_base_id,
+                actual: rebuilt_base_id,
+            };
+            self.fold_failure = Some(e.clone());
+            return Err(e);
+        }
+        if let Some(a) = anchor {
+            let hyb = self
+                .hyb
+                .as_mut()
+                .expect("HybridEpmtEngine owns HybridPmt when idle");
+            let rec = PersistedAnchor {
+                block_hash: a.base_block_hash,
+                blue_score: a.base_blue_score,
+                base_id: rebuilt_base_id,
+                pin_depth: hyb.top.pin_depth,
+                params_digest: a.params_digest,
+            }
+            .encode();
+            hyb.store.put_meta(&a.key, &rec)?;
+        }
+        Ok(())
+    }
+
     /// Rewinds the engine to the latest applied state with `last_blue_score <= target_blue_score`.
     ///
     /// - If `target_blue_score` lies inside the current epoch (`>= opening_blue_score`), rolls
@@ -3310,6 +3808,9 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
     /// - Returns `Err(EpmtError::UndoWindowUncovered { .. })`, changing nothing, when no retained
     ///   state is at or below `target_blue_score` (for example below the construction point).
     pub fn rewind_to_blue_score(&mut self, target_blue_score: u64) -> Result<()> {
+        if let Some(e) = &self.fold_failure {
+            return Err(e.clone());
+        }
         if target_blue_score >= self.last_blue_score {
             return Ok(());
         }
@@ -3324,21 +3825,11 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
                     let _ = std::fs::remove_file(spill_path);
                     self.delta_curr_spill_path = None;
                 } else {
-                    let f = std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(spill_path)
-                        .map_err(|e| {
-                            EpmtError::Storage(format!(
-                                "truncate delta spill {}: {e}",
-                                spill_path.display()
-                            ))
-                        })?;
-                    f.set_len(cp.delta_curr_spill_len).map_err(|e| {
-                        EpmtError::Storage(format!(
-                            "truncate delta spill {}: {e}",
-                            spill_path.display()
-                        ))
-                    })?;
+                    truncate_spill_file(
+                        spill_path,
+                        cp.delta_curr_spill_len,
+                        &cp.delta_curr_spill_digest,
+                    )?;
                 }
             }
             self.last_blue_score = cp.last_blue_score;
@@ -3348,12 +3839,20 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
             self.delta_curr_gross_mutations = cp.delta_curr_gross_mutations;
             self.delta_curr_in_ram_bytes = cp.delta_curr_in_ram_bytes;
             self.delta_curr_spill_len = cp.delta_curr_spill_len;
+            self.delta_curr_spill_digest = cp.delta_curr_spill_digest;
             self.utxo_commitment = cp.utxo_commitment;
             self.intra_epoch_checkpoints.truncate(pos + 1);
             return Ok(());
         }
 
         let target_epoch = self.schedule.epoch_id(target_blue_score);
+        let window_floor = self.epoch_id.saturating_sub(self.max_undo_epochs);
+        if target_epoch < window_floor {
+            return Err(EpmtError::UndoWindowUncovered {
+                target_epoch_id: target_epoch,
+                earliest_available: Some(window_floor),
+            });
+        }
         // An epoch's checkpoint sits at its opening block, which can lie above the target (the
         // target precedes that epoch's first chain block, or the construction point).
         let Some(open_epoch) = self
@@ -3393,6 +3892,9 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
         additions: &[(Key, E)],
         meter: Option<Arc<Meter>>,
     ) -> Result<()> {
+        if let Some(e) = &self.fold_failure {
+            return Err(e.clone());
+        }
         if blue_score <= self.last_blue_score {
             return Err(EpmtError::BlueScoreRegression {
                 parent: self.last_blue_score,
@@ -3441,22 +3943,36 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
                             >= self.delta_spill_threshold_bytes);
                 if would_spill {
                     // All-or-nothing: engine fields change only after the record is on disk.
-                    let rec = encode_delta_spill_record(&rems_sorted, &hashed_adds);
+                    let rec = encode_delta_spill_record(
+                        &block_hash,
+                        blue_score,
+                        &rems_sorted,
+                        &hashed_adds,
+                    );
                     match self.delta_curr_spill_path.clone() {
                         Some(p) => {
-                            write_spill_record_at(&p, self.delta_curr_spill_len, &rec)?;
+                            let mut digest = self.delta_curr_spill_digest.clone();
+                            digest.push(&rec);
+                            write_spill_record_at(
+                                &p,
+                                self.delta_curr_spill_len,
+                                &rec,
+                                &digest.trailer(),
+                                &self.delta_curr_spill_digest.trailer(),
+                            )?;
                             self.delta_curr_spill_len += rec.len() as u64;
+                            self.delta_curr_spill_digest = digest;
                         }
                         None => {
                             let dir = self.delta_spill_dir.as_ref().unwrap();
                             let p = dir.join(format!("delta_ep_{}.bin", self.epoch_id));
-                            let len = {
-                                let existing =
-                                    crate::state::collect_delta_chunks(self.delta_curr_log.as_ref());
+                            let (len, digest) = {
+                                let existing = collect_delta_chunks(self.delta_curr_log.as_ref());
                                 create_spill_file(&p, &existing, &rec)?
                             };
                             self.delta_curr_spill_path = Some(p);
                             self.delta_curr_spill_len = len;
+                            self.delta_curr_spill_digest = digest;
                             self.delta_curr_log = None;
                             self.delta_curr_in_ram_bytes = 0;
                         }
@@ -3496,18 +4012,32 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
         let prev_fold_input = self.delta_prev_fold_input();
         let (promoted_log, promoted_spill_path, staged) = if let Some(droot) = diff_root {
             if let Some(spill_path) = self.delta_curr_spill_path.clone() {
-                let rec = encode_delta_spill_record(&rems_sorted, &hashed_adds);
-                write_spill_record_at(&spill_path, self.delta_curr_spill_len, &rec)?;
-                (None, Some(spill_path.clone()), StagedSpill::Appended(spill_path))
+                let rec =
+                    encode_delta_spill_record(&block_hash, blue_score, &rems_sorted, &hashed_adds);
+                let mut digest = self.delta_curr_spill_digest.clone();
+                digest.push(&rec);
+                write_spill_record_at(
+                    &spill_path,
+                    self.delta_curr_spill_len,
+                    &rec,
+                    &digest.trailer(),
+                    &self.delta_curr_spill_digest.trailer(),
+                )?;
+                (
+                    None,
+                    Some(spill_path.clone()),
+                    StagedSpill::Appended(spill_path),
+                )
             } else if self.delta_spill_dir.is_some()
                 && self.delta_curr_in_ram_bytes.saturating_add(chunk_bytes)
                     >= self.delta_spill_threshold_bytes
             {
                 let dir = self.delta_spill_dir.as_ref().unwrap();
                 let spill_path = dir.join(format!("delta_ep_{}.bin", self.epoch_id));
-                let rec = encode_delta_spill_record(&rems_sorted, &hashed_adds);
+                let rec =
+                    encode_delta_spill_record(&block_hash, blue_score, &rems_sorted, &hashed_adds);
                 {
-                    let existing = crate::state::collect_delta_chunks(self.delta_curr_log.as_ref());
+                    let existing = collect_delta_chunks(self.delta_curr_log.as_ref());
                     create_spill_file(&spill_path, &existing, &rec)?;
                 }
                 (None, Some(spill_path.clone()), StagedSpill::Created(spill_path))
@@ -3536,8 +4066,12 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
                 Err(e) => {
                     match staged {
                         StagedSpill::Appended(p) => {
-                            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p) {
-                                let _ = f.set_len(self.delta_curr_spill_len);
+                            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&p) {
+                                let _ = restore_spill_end(
+                                    &mut f,
+                                    self.delta_curr_spill_len,
+                                    &self.delta_curr_spill_digest.trailer(),
+                                );
                             }
                         }
                         StagedSpill::Created(p) => {
@@ -3573,6 +4107,7 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
         self.delta_curr_gross_mutations = 0;
         self.delta_curr_in_ram_bytes = 0;
         self.delta_curr_spill_len = 0;
+        self.delta_curr_spill_digest = SpillDigest::new();
 
         self.epoch_anchor = compute_epoch_anchor(
             new_epoch,
@@ -3594,7 +4129,7 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
 
         let cp = self.current_checkpoint();
         self.epoch_checkpoints.insert(new_epoch, cp);
-        if let Some(min_keep) = new_epoch.checked_sub(self.max_undo_epochs.saturating_add(1)) {
+        if let Some(min_keep) = new_epoch.checked_sub(self.retained_epochs()) {
             let expired_spills: Vec<PathBuf> = self
                 .epoch_checkpoints
                 .iter()
@@ -3615,8 +4150,11 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
             None => DeltaFoldInput::InMemory(promoted_log),
         };
         if self.async_pipeline && !next_fold_input.is_empty() {
-            // The fold's result is the post-state of this opening block, which becomes the
-            // committed base when it is joined; its anchor goes into the fold's final batch.
+            // The fold's result is the post-state of this opening block. It becomes the committed
+            // base at the next opening block, when it is joined; until then the base is the
+            // previous opening block's state. Its anchor, naming this block, goes into the fold's
+            // final batch, so a reopen of that store steps the pages back one epoch with this
+            // fold's undo record (`resume`) instead of resuming at this block.
             let anchor = self.anchor_spec(block_hash, blue_score);
             let hyb = self
                 .hyb
@@ -3647,9 +4185,17 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
         if let Some(pending) = self.pending.take() {
             let outcome = pending.wait();
             self.hyb = Some(outcome.hyb);
-            let (t, b, c, ms) = outcome.result?;
-            return Ok((t, b, c, Some(ms)));
+            return match outcome.result {
+                Ok((t, b, c, ms)) => Ok((t, b, c, Some(ms))),
+                Err(e) => {
+                    self.fold_failure = Some(e.clone());
+                    Err(e)
+                }
+            };
         }
+        // The first boundary after a resume point folds nothing and records no undo: the store
+        // keeps whatever record produced the resume block's state.
+        let record_undo = self.resume_epoch != Some(self.epoch_id);
         let anchor = self.anchor_spec(self.opening_block_hash, self.opening_blue_score);
         let anchor_write = AnchorWrite::put_or_keep(anchor.as_ref());
         let base_id = self.base_id;
@@ -3663,7 +4209,7 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
                 &[],
                 m_ref,
                 Phase::Background,
-                true,
+                record_undo,
                 anchor_write,
                 None,
             )?;

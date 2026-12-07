@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-OUT="${1:-GATE_OUTPUT_v0.9.9.md}"
+OUT="${1:-GATE_OUTPUT_v0.9.10.md}"
 TMPDIR_GATES="$(mktemp -d)"
 LIVE_SIDECAR=""
 LIVE_BRIDGE=""
@@ -49,7 +49,7 @@ check() {
 }
 
 {
-  echo "# kaspa-epmt v0.9.9 (Spec v2.4): Verification Gate Output"
+  echo "# kaspa-epmt v0.9.10 (Spec v2.4): Verification Gate Output"
   echo ""
   echo "Generated on: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
   echo "Host: $(uname -srm) | Rust: $(rustc --version) | Cargo: $(cargo --version)"
@@ -139,9 +139,11 @@ check() {
   echo '```text'
   if command -v cargo-fuzz >/dev/null 2>&1; then
     python3 -I python/seed_fuzz_corpus.py
-    for tgt in decode_entry verify_proof verify_batch_proof verify_delta_proof hash_block_diff page_and_undo snapshot_messages; do
-      echo "$ cargo +nightly fuzz run $tgt -- -max_total_time=30"
-      (cd fuzz && cargo +nightly fuzz run "$tgt" -- -max_total_time=30)
+    source fuzz/targets.sh
+    for tgt in "${FUZZ_TARGETS[@]}"; do
+      flags="$(fuzz_run_flags "$tgt")"
+      echo "$ cargo +nightly fuzz run $tgt -- -max_total_time=30 ${flags}"
+      (cd fuzz && cargo +nightly fuzz run "$tgt" -- -max_total_time=30 ${flags})
     done
   else
     echo "cargo-fuzz not installed (install with: cargo install cargo-fuzz)"

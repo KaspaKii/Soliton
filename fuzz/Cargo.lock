@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "kaspa-epmt"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "blake2b_simd",
  "kaspa-epmt-verify",
@@ -122,12 +122,13 @@ name = "kaspa-epmt-fuzz"
 version = "0.0.0"
 dependencies = [
  "kaspa-epmt",
+ "kaspa-epmt-verify",
  "libfuzzer-sys",
 ]
 
 [[package]]
 name = "kaspa-epmt-verify"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "blake2b_simd",
 ]

@@ -221,16 +221,26 @@ pub fn verify_delta_event_proof_sched_wasm(
 }
 
 /// Verifies a raw 196-byte snapshot opening message against a confirmed header commitment.
+/// `expected_base_block_hash` (32 bytes) is the base block the caller syncs to, the pruning point
+/// in Spec Section 9.6 step 1, which says the opening MUST name it; so it is required.
 #[wasm_bindgen]
 pub fn verify_opening_wasm(
     opening_196b: &[u8],
     header_commitment: &[u8],
     parent_blue_score: u64,
     epoch_width: u64,
+    expected_base_block_hash: &[u8],
 ) -> Result<String, JsValue> {
     let hdr = parse_h32(header_commitment, "header_commitment")?;
-    let v = verify_opening_bytes(opening_196b, &hdr, parent_blue_score, epoch_width, None)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let expected = parse_h32(expected_base_block_hash, "expected_base_block_hash")?;
+    let v = verify_opening_bytes(
+        opening_196b,
+        &hdr,
+        parent_blue_score,
+        epoch_width,
+        Some(&expected),
+    )
+    .map_err(|e| JsValue::from_str(&e.to_string()))?;
     Ok(opening_json(v))
 }
 
@@ -241,11 +251,19 @@ pub fn verify_opening_sched_wasm(
     header_commitment: &[u8],
     parent_blue_score: u64,
     schedule_flat: &[u64],
+    expected_base_block_hash: &[u8],
 ) -> Result<String, JsValue> {
     let hdr = parse_h32(header_commitment, "header_commitment")?;
     let schedule = parse_schedule(schedule_flat)?;
-    let v = verify_opening_bytes_with_schedule(opening_196b, &hdr, parent_blue_score, &schedule, None)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let expected = parse_h32(expected_base_block_hash, "expected_base_block_hash")?;
+    let v = verify_opening_bytes_with_schedule(
+        opening_196b,
+        &hdr,
+        parent_blue_score,
+        &schedule,
+        Some(&expected),
+    )
+    .map_err(|e| JsValue::from_str(&e.to_string()))?;
     Ok(opening_json(v))
 }
 

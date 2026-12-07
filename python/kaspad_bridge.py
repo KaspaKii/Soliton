@@ -202,10 +202,48 @@ class SelectedChainTracker:
     def tip(self) -> Optional[str]:
         return self.chain[-1] if self.chain else None
 
+    def truncate_to(self, block_hash: str) -> None:
+        """Drops every tracked block above `block_hash`, which must be tracked."""
+        idx = self.chain.index(block_hash)
+        del self.chain[idx + 1 :]
+
     def push(self, block_hash: str) -> None:
         self.chain.append(block_hash)
         if len(self.chain) > self.max_depth:
             del self.chain[: len(self.chain) - self.max_depth]
+
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _require_hash_hex(value: Any, what: str) -> str:
+    """Returns `value` if it is a 64-hex-character string, else raises `ValueError`."""
+    if not isinstance(value, str) or len(value) != 64 or not set(value) <= _HEX_DIGITS:
+        raise ValueError(f"{what} is missing or not 64 hex characters: {str(value)[:80]!r}")
+    return value
+
+
+def _require_uint(obj: Dict[str, Any], field: str, bits: int, what: str) -> int:
+    """Returns `obj[field]` as an unsigned integer below 2^bits. Accepts a JSON number or a decimal
+    string; raises `ValueError` if the field is missing or anything else."""
+    if field not in obj:
+        raise ValueError(f"{what}: field {field!r} is missing")
+    v = obj[field]
+    if isinstance(v, bool) or not (isinstance(v, int) or (isinstance(v, str) and v.isascii() and v.isdigit())):
+        raise ValueError(f"{what}: field {field!r} is not an unsigned integer: {str(v)[:40]!r}")
+    n = int(v)
+    if not 0 <= n < (1 << bits):
+        raise ValueError(f"{what}: field {field!r} is out of range: {n}")
+    return n
+
+
+def selected_parent_hash(blk: Dict[str, Any]) -> str:
+    """The block's selected parent (`verboseData.selectedParentHash`); raises `ValueError` if
+    it is missing or malformed."""
+    verbose = blk.get("verboseData")
+    if not isinstance(verbose, dict):
+        raise ValueError("block verboseData is missing")
+    return _require_hash_hex(verbose.get("selectedParentHash"), "verboseData.selectedParentHash")
 
 
 def _is_coinbase_tx(tx: Dict[str, Any]) -> bool:
@@ -257,10 +295,14 @@ def build_mergeset_utxo_diff(
     `accepted_txids` across `accepting_block`'s mergeset (blues + reds + accepting block),
     cancelling intra-mergeset spend-after-create pairs so `removals` and `additions` are disjoint.
     Raises `UnresolvedAcceptedTxids` if any accepted txid is absent from the supplied blocks, so
-    a partial diff is never returned.
+    a partial diff is never returned, and `ValueError` if a field the diff needs (the accepting
+    header's `daaScore`, an input's previous outpoint, an output's value) is missing or malformed:
+    no default is ever substituted.
     """
-    hdr = accepting_block.get("header", {})
-    daa_score = int(hdr.get("daaScore", hdr.get("blueScore", 0)))
+    hdr = accepting_block.get("header")
+    if not isinstance(hdr, dict):
+        raise ValueError("accepting block header is missing")
+    daa_score = _require_uint(hdr, "daaScore", 64, "accepting block header")
 
     tx_by_id: Dict[str, Dict[str, Any]] = {}
     for blk in [accepting_block, *mergeset_blocks]:
@@ -281,11 +323,11 @@ def build_mergeset_utxo_diff(
         is_cb = _is_coinbase_tx(tx)
 
         for inp in tx.get("inputs", []):
-            prev = inp.get("previousOutpoint", {})
-            ptx = prev.get("transactionId", "")
-            if len(ptx) != 64:
-                continue
-            key = (ptx, int(prev.get("index", 0)))
+            prev = inp.get("previousOutpoint")
+            if not isinstance(prev, dict):
+                raise ValueError(f"tx {txid[:12]}..: input without previousOutpoint")
+            ptx = _require_hash_hex(prev.get("transactionId"), f"tx {txid[:12]}..: previous txid")
+            key = (ptx, _require_uint(prev, "index", 32, f"tx {txid[:12]}..: previous outpoint"))
             if key in additions_map:
                 # Created and spent within the same chain block's mergeset: net zero change.
                 del additions_map[key]
@@ -298,7 +340,7 @@ def build_mergeset_utxo_diff(
             additions_map[key] = {
                 "txid": txid,
                 "index": out_idx,
-                "amount": int(out.get("value", 0)),
+                "amount": _require_uint(out, "value", 64, f"tx {txid[:12]}.. output {out_idx}"),
                 "block_daa_score": daa_score,
                 "is_coinbase": is_cb,
                 "spk_version": spk_version,
@@ -369,6 +411,8 @@ async def process_virtual_chain_notification(
 
         # Resolve the full mergeset diff first. Nothing is posted until every accepted txid resolves.
         blk: Optional[Dict[str, Any]] = None
+        selected_parent = ""
+        blue_score = 0
         removals: List[Dict[str, Any]] = []
         additions: List[Dict[str, Any]] = []
         last_reason = ""
@@ -396,6 +440,8 @@ async def process_virtual_chain_notification(
                 removals, additions = build_mergeset_utxo_diff(
                     blk, mergeset_blocks, accepted_txids
                 )
+                selected_parent = selected_parent_hash(blk)
+                blue_score = _require_uint(blk.get("header", {}), "blueScore", 64, "block header")
                 last_reason = ""
                 break
             except asyncio.CancelledError:
@@ -412,9 +458,6 @@ async def process_virtual_chain_notification(
                 bh, f"mergeset diff unresolved after {max_attempts} attempts ({last_reason})"
             )
 
-        hdr = blk.get("header", {})
-        blue_score = int(hdr.get("blueScore", 0))
-
         payload: Dict[str, Any] = {
             "block_hash": bh,
             "blue_score": blue_score,
@@ -422,6 +465,21 @@ async def process_virtual_chain_notification(
             "additions": additions,
         }
         parent_bh = tracker.tip()
+        if parent_bh is not None and parent_bh != selected_parent:
+            # The block does not extend the tracked tip. If its selected parent is tracked, a
+            # reorg was not reported: roll back to it. Otherwise posting would leave a gap.
+            if selected_parent not in tracker.chain:
+                raise BridgeGapError(
+                    bh,
+                    f"selected parent {selected_parent[:12]}.. is not on the tracked chain "
+                    f"(tracked tip {parent_bh[:12]}..)",
+                )
+            tracker.truncate_to(selected_parent)
+            print(
+                f"reorg: selected parent {selected_parent[:12]}.. is below the tracked tip "
+                f"{parent_bh[:12]}..; rolled back to it"
+            )
+            parent_bh = selected_parent
         if parent_bh is not None:
             payload["parent_block_hash"] = parent_bh
 
@@ -632,6 +690,7 @@ async def _run_self_tests() -> None:
 
     # 2. Interleaved notification + response-by-id matching + mergeset accepted tx filtering
     #    + intra-mergeset cancellation + reorg handling + stop-on-gap failure policy
+    b0 = "10" * 32  # b1's selected parent, never tracked
     b1 = "11" * 32
     b2 = "22" * 32
     b2_fork = "33" * 32
@@ -645,7 +704,7 @@ async def _run_self_tests() -> None:
     blocks_db: Dict[str, Dict[str, Any]] = {
         b1: {
             "header": {"blueScore": 10, "daaScore": 10},
-            "verboseData": {"mergeSetBluesHashes": [m_blue], "mergeSetRedsHashes": []},
+            "verboseData": {"selectedParentHash": b0, "mergeSetBluesHashes": [m_blue], "mergeSetRedsHashes": []},
             "transactions": [
                 {
                     "subnetworkId": COINBASE_SUBNETWORK_ID,
@@ -662,7 +721,7 @@ async def _run_self_tests() -> None:
         },
         m_blue: {
             "header": {"blueScore": 9, "daaScore": 9},
-            "verboseData": {"mergeSetBluesHashes": [], "mergeSetRedsHashes": []},
+            "verboseData": {"selectedParentHash": b0, "mergeSetBluesHashes": [], "mergeSetRedsHashes": []},
             "transactions": [
                 {
                     "verboseData": {"transactionId": tx_m1},
@@ -682,12 +741,12 @@ async def _run_self_tests() -> None:
         },
         b2: {
             "header": {"blueScore": 11, "daaScore": 11},
-            "verboseData": {"mergeSetBluesHashes": [], "mergeSetRedsHashes": []},
+            "verboseData": {"selectedParentHash": b1, "mergeSetBluesHashes": [], "mergeSetRedsHashes": []},
             "transactions": [],
         },
         b2_fork: {
             "header": {"blueScore": 11, "daaScore": 11},
-            "verboseData": {"mergeSetBluesHashes": [], "mergeSetRedsHashes": []},
+            "verboseData": {"selectedParentHash": b1, "mergeSetBluesHashes": [], "mergeSetRedsHashes": []},
             "transactions": [],
         },
     }
@@ -830,10 +889,10 @@ async def _run_self_tests() -> None:
         # 2c. Persistent HTTP 4xx: stop at once (no retry), and post nothing after it.
         b3 = "55" * 32
         b4 = "66" * 32
-        for h in (b3, b4):
+        for h, sp in ((b3, b2_fork), (b4, b3)):
             blocks_db[h] = {
                 "header": {"blueScore": 12, "daaScore": 12},
-                "verboseData": {"mergeSetBluesHashes": [], "mergeSetRedsHashes": []},
+                "verboseData": {"selectedParentHash": sp, "mergeSetBluesHashes": [], "mergeSetRedsHashes": []},
                 "transactions": [],
             }
         attempts_4xx: List[str] = []
@@ -898,8 +957,105 @@ async def _run_self_tests() -> None:
             assert exc.block_hash == b3
         assert attempts_conn == [b3, b3, b3]
         assert len(posted) == 3 and tracker.tip() == b2_fork
+
+        # 2e. Selected parent check. A block whose selected parent is tracked below the tip
+        #     (an unreported reorg) rolls the tracker back and names that parent.
+        b5 = "77" * 32
+        blocks_db[b5] = {
+            "header": {"blueScore": 11, "daaScore": 11},
+            "verboseData": {"selectedParentHash": b1, "mergeSetBluesHashes": [], "mergeSetRedsHashes": []},
+            "transactions": [],
+        }
+
+        def one_block(h: str) -> Dict[str, Any]:
+            return {
+                "removedChainBlockHashes": [],
+                "addedChainBlockHashes": [h],
+                "acceptedTransactionIds": [{"acceptingBlockHash": h, "acceptedTransactionIds": []}],
+            }
+
+        assert tracker.chain[-2:] == [b1, b2_fork]
+        await process_virtual_chain_notification(
+            client, cache, tracker, one_block(b5), "u", post_fn=fake_post, sleep_fn=no_sleep
+        )
+        assert posted[-1][0]["block_hash"] == b5 and posted[-1][0]["parent_block_hash"] == b1
+        assert tracker.chain[-2:] == [b1, b5]
+        #     A selected parent that is not tracked at all stops the bridge, posting nothing.
+        b6 = "88" * 32
+        blocks_db[b6] = {
+            "header": {"blueScore": 13, "daaScore": 13},
+            "verboseData": {"selectedParentHash": "99" * 32, "mergeSetBluesHashes": [], "mergeSetRedsHashes": []},
+            "transactions": [],
+        }
+        n_posted = len(posted)
+        try:
+            await process_virtual_chain_notification(
+                client, cache, tracker, one_block(b6), "u", post_fn=fake_post, sleep_fn=no_sleep
+            )
+            raise AssertionError("an untracked selected parent must stop the bridge")
+        except BridgeGapError as exc:
+            assert exc.block_hash == b6 and "not on the tracked chain" in str(exc)
+        assert len(posted) == n_posted and tracker.tip() == b5
+        #     A block without a selected parent hash is malformed: bounded retries, then stop.
+        b7 = "8a" * 32
+        blocks_db[b7] = {
+            "header": {"blueScore": 12, "daaScore": 12},
+            "verboseData": {"mergeSetBluesHashes": [], "mergeSetRedsHashes": []},
+            "transactions": [],
+        }
+        try:
+            await process_virtual_chain_notification(
+                client, cache, tracker, one_block(b7), "u", post_fn=fake_post, max_attempts=2,
+                sleep_fn=no_sleep,
+            )
+            raise AssertionError("a block without selectedParentHash must stop the bridge")
+        except BridgeGapError as exc:
+            assert exc.block_hash == b7 and "selectedParentHash" in str(exc)
+        assert len(posted) == n_posted
     finally:
         await client.close()
+
+    # 2f. Missing or malformed RPC fields stop the diff; no default is substituted.
+    def mutated(h: str, fn: Any) -> Dict[str, Any]:
+        blk = json.loads(json.dumps(blocks_db[h]))
+        fn(blk)
+        return blk
+
+    def prev_out(b: Dict[str, Any]) -> Dict[str, Any]:
+        return b["transactions"][0]["inputs"][0]["previousOutpoint"]
+
+    accepted = [tx_cb, tx_m1, tx_m2]
+    good = build_mergeset_utxo_diff(blocks_db[b1], [blocks_db[m_blue]], accepted)
+    assert good[0] == [{"txid": tx_prev, "index": 0}]
+    header_cases: Dict[str, Any] = {
+        "header missing": lambda b: b.pop("header"),
+        "daaScore missing": lambda b: b["header"].pop("daaScore"),
+        "daaScore not a number": lambda b: b["header"].update(daaScore="ten"),
+    }
+    mergeset_cases: Dict[str, Any] = {
+        "previousOutpoint missing": lambda b: b["transactions"][0]["inputs"][0].pop("previousOutpoint"),
+        "previous txid missing": lambda b: prev_out(b).pop("transactionId"),
+        "previous txid short": lambda b: prev_out(b).update(transactionId="aa" * 31),
+        "previous txid not hex": lambda b: prev_out(b).update(transactionId="zz" * 32),
+        "index missing": lambda b: prev_out(b).pop("index"),
+        "index negative": lambda b: prev_out(b).update(index=-1),
+        "index over u32": lambda b: prev_out(b).update(index=1 << 32),
+        "index boolean": lambda b: prev_out(b).update(index=True),
+        "value missing": lambda b: b["transactions"][0]["outputs"][0].pop("value"),
+        "value fractional": lambda b: b["transactions"][0]["outputs"][0].update(value=1.5),
+        "value negative": lambda b: b["transactions"][0]["outputs"][0].update(value=-5),
+    }
+    cases = [(n, mutated(b1, fn), [blocks_db[m_blue]]) for n, fn in header_cases.items()]
+    cases += [(n, blocks_db[b1], [mutated(m_blue, fn)]) for n, fn in mergeset_cases.items()]
+    for name, accepting, merged in cases:
+        try:
+            build_mergeset_utxo_diff(accepting, merged, accepted)
+            raise AssertionError(f"malformed field accepted: {name}")
+        except ValueError:
+            pass
+    # Decimal strings, as some RPC encoders send large integers, are still read exactly.
+    as_string = mutated(m_blue, lambda b: b["transactions"][0]["outputs"][1].update(value="200"))
+    assert build_mergeset_utxo_diff(blocks_db[b1], [as_string], accepted) == good
 
     # 3. kaspad v2.0.1 fixes (v0.9.5).
     # 3a. Subscription: `subscribe` with the VirtualChainChanged params; a refusal raises.
@@ -1010,7 +1166,8 @@ async def _run_self_tests() -> None:
 
     print(
         "kaspad_bridge.py self-tests PASSED (mergeset diff, id-matching, reorg parent, unresolved txid stop, "
-        "5xx retry, 4xx stop, v2.0.1 subscribe, v2.0.1 outputs, live start point)"
+        "5xx retry, 4xx stop, selected parent, strict RPC fields, v2.0.1 subscribe, v2.0.1 outputs, "
+        "live start point)"
     )
 
 

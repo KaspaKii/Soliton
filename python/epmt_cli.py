@@ -31,6 +31,36 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import epmt  # noqa: E402
 
 
+# Largest HTTP response body the CLI reads. The largest honest one is a snapshot records
+# response: at most 4,096 records and 1 MiB of entries, hex-encoded in JSON (about 2.7 MB).
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# Wall-clock limit for one whole HTTP request, including reading the body.
+REQUEST_DEADLINE_S = 60.0
+
+
+def _read_capped(url: str, timeout: float, cap: int = MAX_RESPONSE_BYTES) -> bytes:
+    """GETs `url` and returns its body; raises `ValueError` if the body exceeds `cap` bytes and
+    `TimeoutError` if the whole request takes longer than `REQUEST_DEADLINE_S`."""
+    deadline = time.monotonic() + REQUEST_DEADLINE_S
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        declared = resp.headers.get("Content-Length")
+        if declared is not None and declared.isdigit() and int(declared) > cap:
+            raise ValueError(f"response from {url} declares {declared} bytes, over the {cap}-byte cap")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"response from {url} took longer than {REQUEST_DEADLINE_S} s")
+            chunk = resp.read(min(65_536, cap + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(f"response from {url} exceeds the {cap}-byte cap")
+        return b"".join(chunks)
+
+
 class HttpSnapshotPeer:
     """Networked `snapshot_sync` peer talking to `kaspa-epmt-sidecar` over HTTP."""
 
@@ -39,9 +69,7 @@ class HttpSnapshotPeer:
         self.timeout = timeout
 
     def _get_json(self, path: str) -> Any:
-        url = f"{self.base_url}{path}"
-        with urllib.request.urlopen(url, timeout=self.timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return json.loads(_read_capped(f"{self.base_url}{path}", self.timeout).decode("utf-8"))
 
     def get_opening(self) -> bytes:
         dto = self._get_json("/v1/epoch/opening")
@@ -71,15 +99,11 @@ class HttpSnapshotPeer:
 
 
 def _get_json(base_url: str, path: str, timeout: float = 15.0) -> Any:
-    url = f"{base_url.rstrip('/')}{path}"
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return json.loads(_read_capped(f"{base_url.rstrip('/')}{path}", timeout).decode("utf-8"))
 
 
 def _get_text(base_url: str, path: str, timeout: float = 15.0) -> str:
-    url = f"{base_url.rstrip('/')}{path}"
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return resp.read().decode("utf-8")
+    return _read_capped(f"{base_url.rstrip('/')}{path}", timeout).decode("utf-8")
 
 
 def _parse_outpoint(spec: str) -> Tuple[str, int]:
@@ -209,7 +233,9 @@ def _run_self_test() -> None:
         utxos[epmt.make_key(txid, 0)] = entry
 
     gen_bh = hashlib.blake2b(b"cli-http-gen", digest_size=32).digest()
-    state = epmt.EPMTState.from_genesis(utxos, gen_bh, 0, epoch_width=20, ghostdag_k=4)
+    state = epmt.EPMTState.from_genesis(
+        utxos, gen_bh, 0, epoch_width=20, ghostdag_k=4, finality_depth=epmt.KASPA_FINALITY_DEPTH_10BPS
+    )
     # Apply one intra-epoch block so delta-prove also works
     spent_key = sorted(utxos.keys())[0]
     add_txid = rng.randbytes(32)
@@ -238,7 +264,7 @@ def _run_self_test() -> None:
             if self.path == "/v1/status":
                 self._send_json(
                     {
-                        "version": "0.9.9",
+                        "version": "0.9.10",
                         "spec_version": "2.4",
                         "epoch_width": state.epoch_width,
                         "blue_score": state.last_blue_score,
@@ -305,6 +331,13 @@ def _run_self_test() -> None:
                         "proof_hex": p.hex(),
                     }
                 )
+            elif self.path.startswith("/test/big"):
+                body = b"x" * 5_000
+                self.send_response(200)
+                if self.path == "/test/big":
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             else:
                 self.send_error(404)
 
@@ -322,6 +355,15 @@ def _run_self_test() -> None:
         probe_key = sorted(utxos.keys())[10]
         cmd_prove(base_url, f"{probe_key[:32].hex()}:0")
         cmd_delta_prove(base_url, f"{add_txid.hex()}:0")
+
+        # Response bodies over the cap are refused, with or without a Content-Length header.
+        for path in ("/test/big", "/test/big-no-length"):
+            assert len(_read_capped(base_url + path, 15.0, cap=5_000)) == 5_000
+            try:
+                _read_capped(base_url + path, 15.0, cap=4_999)
+                raise AssertionError("oversized response accepted")
+            except ValueError:
+                pass
     finally:
         srv.shutdown()
         srv.server_close()

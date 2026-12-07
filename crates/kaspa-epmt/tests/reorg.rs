@@ -794,7 +794,15 @@ fn hybrid_engine_advance_block_is_atomic_on_fold_error_and_rewind_propagates_pen
     let err = sync_engine
         .advance_block(block_hash_for(11, 10), 10, &[], &[(k10, e10)], None)
         .unwrap_err();
-    assert_eq!(err, EpmtError::RecreatedSpentKey);
+    // The error names the block that re-created the key, not the boundary block.
+    assert_eq!(
+        err,
+        EpmtError::InvalidBlockDiff {
+            block_hash: block_hash_for(11, 2),
+            blue_score: 2,
+            reason: Box::new(EpmtError::RecreatedSpentKey),
+        }
+    );
 
     // Engine state MUST be completely unchanged (no half-applied block)
     assert_eq!(sync_engine.epoch_id, snap_epoch);
@@ -836,8 +844,20 @@ fn hybrid_engine_advance_block_is_atomic_on_fold_error_and_rewind_propagates_pen
         .advance_block(block_hash_for(12, 5), 5, &[], &[], None)
         .unwrap();
 
+    let named = EpmtError::InvalidBlockDiff {
+        block_hash: block_hash_for(12, 2),
+        blue_score: 2,
+        reason: Box::new(EpmtError::RecreatedSpentKey),
+    };
     let rewind_err = async_engine.rewind_hybrid_to_before(1).unwrap_err();
-    assert_eq!(rewind_err, EpmtError::RecreatedSpentKey);
+    assert_eq!(rewind_err, named);
+    // The failure is not consumed: the same call, a block rewind and the next block return it.
+    assert_eq!(async_engine.rewind_hybrid_to_before(1), Err(named.clone()));
+    assert_eq!(async_engine.rewind_to_blue_score(1), Err(named.clone()));
+    assert_eq!(
+        async_engine.advance_block(block_hash_for(12, 6), 6, &[], &[], None),
+        Err(named)
+    );
 }
 
 #[test]
@@ -1364,32 +1384,36 @@ fn top_arena_parallel_simd_l18_and_persisted_anchor_meta_parity() {
     let m_full = kaspa_epmt::Meter::new();
     let m_hyb = kaspa_epmt::Meter::new();
     let full_tree = build_pmt_from_map(&init, Some(&m_full), Phase::Background).unwrap();
-    let hyb_l18 = HybridPmt::from_map(&init, 18, MemSubtreeStore::new(), Some(&m_hyb), Phase::Background)
-        .unwrap();
+    let hyb_l18 = HybridPmt::from_map(
+        &init,
+        18,
+        MemSubtreeStore::new(),
+        Some(&m_hyb),
+        Phase::Background,
+    )
+    .unwrap();
     assert_eq!(hyb_l18.root_triple(), root_triple(full_tree.as_ref()));
     assert_eq!(m_hyb.snapshot().bg_comp, m_full.snapshot().bg_comp);
 
-    // Persisted 90-byte anchor metadata updates automatically across epoch folds and rewinds
+    // Persisted anchor metadata updates automatically across epoch folds and rewinds
     let gen_hash = block_hash_for(40, 0);
-    let mut engine = HybridEpmtEngine::from_hybrid(
-        hyb_l18,
-        gen_hash,
-        0,
-        10,
-        2,
-        432_000,
-        None,
-    )
-    .unwrap()
-    .with_async_pipeline(false)
-    .with_persisted_anchor_meta(b"test_anchor".to_vec())
-    .unwrap();
+    let mut engine = HybridEpmtEngine::from_hybrid(hyb_l18, gen_hash, 0, 10, 2, 432_000, None)
+        .unwrap()
+        .with_async_pipeline(false)
+        .with_persisted_anchor_meta(b"test_anchor".to_vec())
+        .unwrap();
 
     let mut live = init.clone();
     for bs in 1..=20u64 {
         let blk = gen_block(&mut rng, 40, bs, &mut live);
         engine
-            .advance_block(blk.hash, blk.blue_score, &blk.removals, &blk.additions, None)
+            .advance_block(
+                blk.hash,
+                blk.blue_score,
+                &blk.removals,
+                &blk.additions,
+                None,
+            )
             .unwrap();
     }
     assert_eq!(engine.epoch_id, 2);
@@ -1400,14 +1424,25 @@ fn top_arena_parallel_simd_l18_and_persisted_anchor_meta_parity() {
         .get_meta(b"test_anchor")
         .unwrap()
         .expect("anchor persisted");
-    assert_eq!(raw.len(), 90);
-    assert_eq!(&raw[0..32], &engine.base_block_hash);
-    assert_eq!(u64::from_le_bytes(raw[32..40].try_into().unwrap()), engine.base_blue_score);
-    assert_eq!(&raw[40..88], &engine.base_id);
-    assert_eq!(u16::from_le_bytes([raw[88], raw[89]]), 18);
+    let anchor = kaspa_epmt::PersistedAnchor::decode(&raw).expect("current anchor format");
+    assert_eq!(anchor.block_hash, engine.base_block_hash);
+    assert_eq!(anchor.blue_score, engine.base_blue_score);
+    assert_eq!(anchor.base_id, engine.base_id);
+    assert_eq!(anchor.pin_depth, 18);
+    let segment = kaspa_epmt::SegmentParams {
+        start_blue_score: 0,
+        epoch_width: 10,
+        ghostdag_k: 2,
+        finality_depth: 432_000,
+    };
+    assert_eq!(
+        anchor.params_digest,
+        kaspa_epmt::engine_params_digest(&[segment])
+    );
 
     // Cold reopen using persisted anchor passes base_id verification
     let store_clone = engine.hybrid_if_idle().unwrap().store.clone();
-    let reopened = HybridPmt::reopen_from_store(18, store_clone, true, Some(&engine.base_id)).unwrap();
+    let reopened =
+        HybridPmt::reopen_from_store(18, store_clone, true, Some(&engine.base_id)).unwrap();
     assert_eq!(reopened.root_triple(), engine.base_triple());
 }

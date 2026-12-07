@@ -13,6 +13,7 @@
 //! carrying header gets the values to try from [`carried_parent_blue_scores`].
 
 #![cfg_attr(not(feature = "std"), no_std)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 
@@ -173,6 +174,13 @@ pub enum ScheduleError {
         epoch_width: u64,
         prev_ghostdag_k: u64,
     },
+    /// `E_{j-1} <= k_j + 1`: when k rises at the boundary, the first block past it can have its
+    /// selected parent two epochs back.
+    PrevWidthNotAboveK {
+        index: usize,
+        prev_epoch_width: u64,
+        ghostdag_k: u64,
+    },
     /// A flat schedule encoding whose length is not a non-zero multiple of 3.
     FlatLength(usize),
 }
@@ -228,6 +236,14 @@ impl fmt::Display for ScheduleError {
                 f,
                 "segment {index}: epoch_width {epoch_width} must be > previous ghostdag_k + 1 ({prev_ghostdag_k} + 1)"
             ),
+            ScheduleError::PrevWidthNotAboveK {
+                index,
+                prev_epoch_width,
+                ghostdag_k,
+            } => write!(
+                f,
+                "segment {index}: previous epoch_width {prev_epoch_width} must be > ghostdag_k + 1 ({ghostdag_k} + 1)"
+            ),
             ScheduleError::FlatLength(n) => {
                 write!(f, "flat schedule length {n} is not a non-zero multiple of 3")
             }
@@ -260,7 +276,7 @@ impl EpochSchedule {
 
     /// Node-side constructor. Derives every `start_epoch_id` and enforces: B_0 = 0; strictly
     /// increasing B_j; (B_{j+1} - B_j) mod E_j == 0; E_j > k_j + 1; E_j divides finality_depth_j;
-    /// E_{j+1} > k_j + 1.
+    /// E_{j+1} > k_j + 1; E_j > k_{j+1} + 1.
     pub fn new(params: &[SegmentParams]) -> core::result::Result<Self, ScheduleError> {
         let first = params.first().ok_or(ScheduleError::Empty)?;
         if first.start_blue_score != 0 {
@@ -294,6 +310,13 @@ impl EpochSchedule {
                             index,
                             epoch_width: p.epoch_width,
                             prev_ghostdag_k: prev_p.ghostdag_k,
+                        });
+                    }
+                    if prev_p.epoch_width <= p.ghostdag_k.saturating_add(1) {
+                        return Err(ScheduleError::PrevWidthNotAboveK {
+                            index,
+                            prev_epoch_width: prev_p.epoch_width,
+                            ghostdag_k: p.ghostdag_k,
                         });
                     }
                     next_start_epoch_id(&segments[prev_index], p.start_blue_score, index)?
@@ -502,7 +525,11 @@ pub fn encode_entry(
     buf
 }
 
-pub fn decode_entry(data: &[u8]) -> Result<DecodedUtxoEntry> {
+/// Checks the Section 4.2 validity rules without decoding: the 20-byte header is present, the
+/// version is 0x01, the reserved flag bits are zero, and a covenant_id flag is followed by 32
+/// bytes. Engines reject a block with an invalid entry, and verifiers reject a proof that would
+/// return one, so a returned entry always decodes.
+pub fn validate_entry(data: &[u8]) -> Result<()> {
     if data.len() < 20 {
         return Err(VerifyError::InvalidEntry("truncated entry header"));
     }
@@ -513,15 +540,21 @@ pub fn decode_entry(data: &[u8]) -> Result<DecodedUtxoEntry> {
     if (flags & !FLAGS_VALID_MASK) != 0 {
         return Err(VerifyError::InvalidEntry("reserved entry flag bits set"));
     }
+    if (flags & FLAG_HAS_COVENANT_ID) != 0 && data.len() < 52 {
+        return Err(VerifyError::InvalidEntry("truncated covenant_id"));
+    }
+    Ok(())
+}
+
+pub fn decode_entry(data: &[u8]) -> Result<DecodedUtxoEntry> {
+    validate_entry(data)?;
+    let flags = data[1];
     let amount = u64::from_le_bytes(data[2..10].try_into().unwrap());
     let block_daa_score = u64::from_le_bytes(data[10..18].try_into().unwrap());
     let spk_version = u16::from_le_bytes([data[18], data[19]]);
     let is_coinbase = (flags & FLAG_IS_COINBASE) != 0;
 
     let (covenant_id, script_start) = if (flags & FLAG_HAS_COVENANT_ID) != 0 {
-        if data.len() < 52 {
-            return Err(VerifyError::InvalidEntry("truncated covenant_id"));
-        }
         let mut cid = [0u8; 32];
         cid.copy_from_slice(&data[20..52]);
         (Some(cid), 52)
@@ -929,6 +962,7 @@ fn verify_proof_at_epoch(
         0x01 => {
             let elen = r.take_u32()? as usize;
             let entry = r.take(elen)?;
+            validate_entry(entry)?;
             h = compute_leaf_hash(key, entry)?;
             c = 1;
             b = elen as u64;
@@ -1169,98 +1203,126 @@ fn verify_batch_proof_at_epoch(
                 Ok((sh, sc, sb))
             }
 
-            fn parse_node(
-                r: &mut Reader<'_>,
-                subset: &[(usize, Key)],
-                parent_d: Option<u16>,
-                constraints: &mut Vec<(u16, u8)>,
-                outcomes: &mut [ProofOutcome],
+            /// An internal node whose children are still being read. The query keys routed to
+            /// it occupy `order[.. hi]` from some start: bit `d` is 0 for those before `mid` (left)
+            /// and 1 for those from `mid` (right). `left` is set once the left child is complete.
+            struct Pending {
+                d: u16,
+                mid: usize,
+                hi: usize,
+                left: Option<(Hash48, u64, u64)>,
+            }
+
+            /// Stable in-place partition of `slot` by bit `d`: keys with bit 0 first, then keys
+            /// with bit 1, each side in its original order. Returns the size of the 0 side.
+            fn partition_by_bit(
+                slot: &mut [u32],
+                scratch: &mut Vec<u32>,
+                keys: &[Key],
+                d: u16,
+            ) -> usize {
+                scratch.clear();
+                let mut zeros = 0;
+                for i in 0..slot.len() {
+                    let ix = slot[i];
+                    if get_bit(&keys[ix as usize], d) == 0 {
+                        slot[zeros] = ix;
+                        zeros += 1;
+                    } else {
+                        scratch.push(ix);
+                    }
+                }
+                slot[zeros..].copy_from_slice(scratch);
+                zeros
+            }
+
+            fn combine(
+                d: u16,
+                (h_l, c_l, b_l): (Hash48, u64, u64),
+                (h_r, c_r, b_r): (Hash48, u64, u64),
             ) -> Result<(Hash48, u64, u64)> {
+                let tot_c = c_l
+                    .checked_add(c_r)
+                    .ok_or(VerifyError::InvalidProof("batch count overflow"))?;
+                let tot_b = b_l
+                    .checked_add(b_r)
+                    .ok_or(VerifyError::InvalidProof("batch bytes overflow"))?;
+                if tot_c > MAX_U48 || tot_b > MAX_U48 {
+                    return Err(VerifyError::InvalidProof("batch proof u48 overflow"));
+                }
+
+                let mut pre = [0u8; 122];
+                pre[0..2].copy_from_slice(&d.to_le_bytes());
+                pre[2..8].copy_from_slice(&pack_u48(c_l)?);
+                pre[8..14].copy_from_slice(&pack_u48(b_l)?);
+                pre[14..20].copy_from_slice(&pack_u48(c_r)?);
+                pre[20..26].copy_from_slice(&pack_u48(b_r)?);
+                pre[26..74].copy_from_slice(&h_l);
+                pre[74..122].copy_from_slice(&h_r);
+                let nh = h48(TAG_NODE, &pre);
+                Ok((nh, tot_c, tot_b))
+            }
+
+            // The tree is read in pre-order with an explicit stack (`path`) instead of recursion,
+            // and the keys routed to each node are a range of one index array that is partitioned
+            // in place, so memory is O(|K| + depth) and stack use is constant for any proof.
+            let mut order: Vec<u32> = (0..keys.len() as u32).collect();
+            let mut scratch: Vec<u32> = Vec::with_capacity(keys.len());
+            let mut path: Vec<Pending> = Vec::new();
+            let (mut lo, mut hi) = (0usize, keys.len());
+            'parse: loop {
+                // Read the node whose routed keys are `order[lo..hi]` (never empty).
                 let tag = r.take(1)?[0];
-                match tag {
+                let mut done = match tag {
                     0x00 => {
                         let d = r.take_u16()?;
-                        if d >= 288 || parent_d.is_some_and(|pd| d <= pd) {
+                        if d >= 288 || path.last().is_some_and(|p| d <= p.d) {
                             return Err(VerifyError::InvalidProof(
                                 "split depth out of bounds or not strictly increasing",
                             ));
                         }
-                        let mut left_sub: Vec<(usize, Key)> = Vec::new();
-                        let mut right_sub: Vec<(usize, Key)> = Vec::new();
-                        for &(orig_idx, k) in subset {
-                            if get_bit(&k, d) == 0 {
-                                left_sub.push((orig_idx, k));
-                            } else {
-                                right_sub.push((orig_idx, k));
-                            }
-                        }
-
-                        let (h_l, c_l, b_l) = if left_sub.is_empty() {
-                            read_stub(r)?
+                        let mid = lo + partition_by_bit(&mut order[lo..hi], &mut scratch, keys, d);
+                        if mid == lo {
+                            let stub = read_stub(&mut r)?;
+                            path.push(Pending { d, mid, hi, left: Some(stub) });
+                            lo = mid;
                         } else {
-                            constraints.push((d, 0));
-                            let res = parse_node(r, &left_sub, Some(d), constraints, outcomes);
-                            constraints.pop();
-                            res?
-                        };
-
-                        let (h_r, c_r, b_r) = if right_sub.is_empty() {
-                            read_stub(r)?
-                        } else {
-                            constraints.push((d, 1));
-                            let res = parse_node(r, &right_sub, Some(d), constraints, outcomes);
-                            constraints.pop();
-                            res?
-                        };
-
-                        let tot_c = c_l
-                            .checked_add(c_r)
-                            .ok_or(VerifyError::InvalidProof("batch count overflow"))?;
-                        let tot_b = b_l
-                            .checked_add(b_r)
-                            .ok_or(VerifyError::InvalidProof("batch bytes overflow"))?;
-                        if tot_c > MAX_U48 || tot_b > MAX_U48 {
-                            return Err(VerifyError::InvalidProof("batch proof u48 overflow"));
+                            path.push(Pending { d, mid, hi, left: None });
+                            hi = mid;
                         }
-
-                        let mut pre = [0u8; 122];
-                        pre[0..2].copy_from_slice(&d.to_le_bytes());
-                        pre[2..8].copy_from_slice(&pack_u48(c_l)?);
-                        pre[8..14].copy_from_slice(&pack_u48(b_l)?);
-                        pre[14..20].copy_from_slice(&pack_u48(c_r)?);
-                        pre[20..26].copy_from_slice(&pack_u48(b_r)?);
-                        pre[26..74].copy_from_slice(&h_l);
-                        pre[74..122].copy_from_slice(&h_r);
-                        let nh = h48(TAG_NODE, &pre);
-                        Ok((nh, tot_c, tot_b))
+                        continue 'parse;
                     }
                     0x01 => {
                         let match_idx = r.take_u32()? as usize;
                         let elen = r.take_u32()? as usize;
-                        if match_idx >= subset.len() {
+                        if match_idx >= hi - lo {
                             return Err(VerifyError::InvalidProof(
                                 "batch member match_idx out of bounds",
                             ));
                         }
                         let entry = r.take(elen)?;
-                        let (orig_idx, matched_key) = subset[match_idx];
-                        let lh = compute_leaf_hash(&matched_key, entry)?;
+                        validate_entry(entry)?;
+                        let orig_idx = order[lo + match_idx] as usize;
+                        let lh = compute_leaf_hash(&keys[orig_idx], entry)?;
                         outcomes[orig_idx] = ProofOutcome::Member(entry.to_vec());
-                        Ok((lh, 1, elen as u64))
+                        (lh, 1, elen as u64)
                     }
                     0x02 => {
                         let kp_slice = r.take(KEY_LEN)?;
                         let mut kp = [0u8; KEY_LEN];
                         kp.copy_from_slice(kp_slice);
-                        for &(_, qk) in subset {
-                            if kp == qk {
+                        for &ix in &order[lo..hi] {
+                            if kp == keys[ix as usize] {
                                 return Err(VerifyError::InvalidProof(
                                     "0x02 absence terminal equals queried key",
                                 ));
                             }
                         }
-                        for &(cd, cbit) in constraints.iter() {
-                            if get_bit(&kp, cd) != cbit {
+                        // Each ancestor constrains bit d: 0 while its left child is being read,
+                        // 1 once the left child is complete.
+                        for p in &path {
+                            let cbit = u8::from(p.left.is_some());
+                            if get_bit(&kp, p.d) != cbit {
                                 return Err(VerifyError::InvalidProof(
                                     "0x02 terminal disagrees with ancestor split bit",
                                 ));
@@ -1282,15 +1344,34 @@ fn verify_batch_proof_at_epoch(
                             pre[40..88].copy_from_slice(&v_prime);
                             h48(TAG_LEAF_H, &pre)
                         };
-                        Ok((lh, 1, elen as u64))
+                        (lh, 1, elen as u64)
                     }
-                    _ => Err(VerifyError::InvalidProof("unknown batch node tag")),
+                    _ => return Err(VerifyError::InvalidProof("unknown batch node tag")),
+                };
+
+                // Hand the finished subtree to its parent; climb while parents are complete.
+                loop {
+                    let Some(top) = path.last_mut() else {
+                        break 'parse done;
+                    };
+                    match top.left {
+                        None => {
+                            top.left = Some(done);
+                            if top.mid < top.hi {
+                                lo = top.mid;
+                                hi = top.hi;
+                                continue 'parse;
+                            }
+                            let right = read_stub(&mut r)?;
+                            done = combine(top.d, done, right)?;
+                        }
+                        Some(left) => {
+                            done = combine(top.d, left, done)?;
+                        }
+                    }
+                    path.pop();
                 }
             }
-
-            let indexed: Vec<(usize, Key)> = keys.iter().copied().enumerate().collect();
-            let mut constraints: Vec<(u16, u8)> = Vec::with_capacity(64);
-            parse_node(&mut r, &indexed, None, &mut constraints, &mut outcomes)?
         }
         _ => return Err(VerifyError::InvalidProof("unknown batch root tag")),
     };
@@ -1631,6 +1712,7 @@ fn verify_delta_event_proof_core(
         None => DeltaEventOutcome::Removed,
         Some((exp_entry_len, exp_leaf_hash)) => {
             let entry = r.take(exp_entry_len)?;
+            validate_entry(entry)?;
             if compute_leaf_hash(key, entry)? != exp_leaf_hash {
                 return Err(VerifyError::InvalidProof("added entry leaf_hash mismatch"));
             }

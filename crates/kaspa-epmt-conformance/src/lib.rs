@@ -6,6 +6,8 @@
 //! Because `encode_rusty_kaspa_utxo` exhaustively destructures `UtxoEntry` with NO `..` wildcard,
 //! adding ANY consensus field to `rusty-kaspa`'s `UtxoEntry` immediately fails compilation here.
 
+#![forbid(unsafe_code)]
+
 use kaspa_consensus_core::tx::{TransactionOutpoint, UtxoEntry};
 use kaspa_epmt::{encode_entry, make_key, Key};
 

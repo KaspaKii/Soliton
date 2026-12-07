@@ -20,6 +20,7 @@ from epmt import (
     FoldOp,
     HonestSnapshotPeer,
     IncrementalHybridPMT,
+    KASPA_FINALITY_DEPTH_10BPS,
     Meter,
     MmrState,
     batch_fold,
@@ -159,7 +160,7 @@ def run_benchmark(
     pin_depth: int,
     seed: int,
 ) -> None:
-    validate_epoch_width(epoch_width, 0)
+    validate_epoch_width(epoch_width, 0, KASPA_FINALITY_DEPTH_10BPS)
     rng = random.Random(seed)
 
     def make_utxo(daa: int, txid: Optional[bytes] = None, idx: int = 0) -> Tuple[bytes, bytes]:
@@ -179,7 +180,10 @@ def run_benchmark(
     m_pmt, m_epmt, m_hyb = Meter(), Meter(), Meter()
 
     pmt_blk = PerBlockPMT(init_utxos, meter=m_pmt)
-    epmt = EPMTState.from_genesis(init_utxos, gen_bh, blue_score=0, epoch_width=epoch_width, meter=m_epmt)
+    epmt = EPMTState.from_genesis(
+        init_utxos, gen_bh, blue_score=0, epoch_width=epoch_width, ghostdag_k=0,
+        finality_depth=KASPA_FINALITY_DEPTH_10BPS, meter=m_epmt
+    )
     hyb = HybridDriver(init_utxos, gen_bh, blue_score=0, epoch_width=epoch_width, pin_depth=pin_depth, meter=m_hyb)
     assert epmt.utxo_commitment == hyb.utxo_commitment
 

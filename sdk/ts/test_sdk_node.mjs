@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import {
   bytesToHex,
   carriedParentCandidates,
+  hexToBytes,
   makeOutpointKey,
   verifyCarriedBatchProof,
   verifyCarriedDeltaEventProof,
@@ -37,10 +38,43 @@ for (const c of lv.carriers) {
     carrierBlueScore: c.carrier_blue_score,
     ghostdagK: lv.ghostdag_k,
     epochConfig: lv.epoch_width,
+    // The opening's own base block (bytes 60..92) stands in for the caller's pruning point.
+    expectedBaseBlockHash: c.carried_epoch_opening.slice(120, 184),
   });
   assert.equal(op.valid, true);
   assert.equal(op.matchedParentBlueScore / BigInt(lv.epoch_width), BigInt(c.parent_epoch_id));
 }
+
+// 2b. The expected base block is required and must match.
+{
+  const c = lv.carriers[0];
+  const base = {
+    opening: c.carried_epoch_opening,
+    headerCommitment: c.carried_utxo_commitment,
+    carrierBlueScore: c.carrier_blue_score,
+    ghostdagK: lv.ghostdag_k,
+    epochConfig: lv.epoch_width,
+  };
+  assert.throws(() => verifyCarriedOpening(wasm, base), /expectedBaseBlockHash is required/);
+  assert.throws(() => verifyCarriedOpening(wasm, { ...base, expectedBaseBlockHash: "ee".repeat(32) }));
+  assert.throws(() => verifyCarriedOpening(wasm, { ...base, expectedBaseBlockHash: "ee".repeat(31) }), /32 bytes/);
+}
+
+// 2c. Strict hex and outpoint parsing.
+for (const bad of ["zz", "1z", "-1", "AB", "abc", " ab", 12, null]) {
+  assert.throws(() => hexToBytes(bad), `hexToBytes(${JSON.stringify(bad)}) accepted`);
+}
+assert.deepEqual(Array.from(hexToBytes("0x0aff")), [10, 255]);
+const tx = "aa".repeat(32);
+for (const badTx of ["zz".repeat(32), "aa".repeat(31), "aa".repeat(33), "AA".repeat(32), "aa".repeat(31) + "a"]) {
+  assert.throws(() => makeOutpointKey(badTx, 0), `txid ${badTx} accepted`);
+}
+for (const badIdx of [2 ** 32 + 5, 2 ** 32, -1, 1.5, "5", NaN, -1n, 2n ** 32n, undefined]) {
+  assert.throws(() => makeOutpointKey(tx, badIdx), `index ${String(badIdx)} accepted`);
+}
+assert.equal(makeOutpointKey(tx, 0).length, 36);
+assert.deepEqual(Array.from(makeOutpointKey(tx, 2 ** 32 - 1).slice(32)), [255, 255, 255, 255]);
+assert.deepEqual(makeOutpointKey(tx, 7n), makeOutpointKey(tx, 7));
 
 // 3. Single-key, batch, and delta proofs verified automatically at a boundary-straddling child (bs=21)
 const pRes = verifyCarriedProof(wasm, {
