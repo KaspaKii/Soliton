@@ -49,7 +49,7 @@ Hashing, safety and CI:
 
 - `EPMT_PORTABLE_BLAKE2B` forces the portable path only for `1`, `true` or `yes` (any case); it is read once, at the first batched hash. Big-endian aarch64 takes the portable path.
 - `kaspa-epmt` denies `unsafe` code except in the NEON module; every other crate forbids it.
-- CI adds aarch64 jobs (`ubuntu-24.04-arm`, `macos-14`) on both hashing paths.
+- CI adds aarch64 jobs (`ubuntu-24.04-arm`, `macos-15`) on both hashing paths.
 - Fuzzing: ten targets (adds snapshot sync with Byzantine peers, epoch schedule, carried opening), a `max_len` per target, `-malloc_limit_mb=32` and `-rss_limit_mb=1024`. The 774-million-input, 30-minute figure covers the seven v0.9.9 targets only.
 
 Documentation:

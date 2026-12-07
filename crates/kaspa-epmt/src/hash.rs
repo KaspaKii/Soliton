@@ -12,6 +12,7 @@ use crate::{Key, INLINE_LEAF_MAX_LEN};
 mod neon;
 
 /// Environment variable that forces the portable BLAKE2b path on aarch64.
+#[cfg_attr(not(all(target_arch = "aarch64", target_endian = "little")), allow(dead_code))]
 pub(crate) const PORTABLE_SWITCH: &str = "EPMT_PORTABLE_BLAKE2B";
 
 /// True when a value of `EPMT_PORTABLE_BLAKE2B` asks for the portable path: `1`, `true` or `yes`,
@@ -660,6 +661,7 @@ mod tests {
         TAG_DROOT, TAG_MMR_L, TAG_MMR_N, TAG_MMR_R, TAG_DEMPTY, TAG_EPOCH, TAG_HDR,
     ];
 
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     fn reference_len(tag: &[u8], outlen: usize, x: &[u8]) -> Vec<u8> {
         let mut p = Params::new();
         p.hash_length(outlen).personal(tag);
