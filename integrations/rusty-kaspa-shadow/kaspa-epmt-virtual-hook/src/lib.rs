@@ -23,10 +23,10 @@ use kaspa_consensus_core::tx::{TransactionOutpoint, UtxoEntry};
 use kaspa_epmt::{
     encode_entry_inline, make_key, EpmtError, Hash32, HybridEpmtEngine, HybridPmt, InlineEntryBuf,
     Key, MemSubtreeStore, Phase, Result, SegmentParams, SubtreeStore, UtxoStepBack,
-    DEFAULT_EPOCH_WIDTH, DEFAULT_GHOSTDAG_K, KASPA_FINALITY_DEPTH_10BPS, RESUME_EPOCHS_BELOW_SINK,
+    recommended_pin_depth, DEFAULT_EPOCH_WIDTH, DEFAULT_GHOSTDAG_K, KASPA_FINALITY_DEPTH_10BPS, RESUME_EPOCHS_BELOW_SINK,
 };
 #[cfg(feature = "rocksdb")]
-use kaspa_epmt::{recommended_pin_depth, resume_epoch, PersistedAnchor, RocksSubtreeStore};
+use kaspa_epmt::{resume_epoch, PersistedAnchor, RocksSubtreeStore};
 use kaspa_hashes::Hash;
 
 #[cfg(feature = "rocksdb")]
@@ -161,11 +161,17 @@ impl VirtualShadowCommitment<MemSubtreeStore> {
     where
         I: IntoIterator<Item = (&'a TransactionOutpoint, &'a UtxoEntry)>,
     {
-        let pin = if cfg.pin_depth == 0 { 16 } else { cfg.pin_depth };
+        let items: Vec<(Key, InlineEntryBuf)> = initial_utxos
+            .into_iter()
+            .map(|(op, entry)| encode_rusty_kaspa_entry_inline(op, entry))
+            .collect();
+        let pin = if cfg.pin_depth == 0 {
+            recommended_pin_depth(items.len() as u64)
+        } else {
+            cfg.pin_depth
+        };
         let hyb = HybridPmt::from_unsorted_iter(
-            initial_utxos
-                .into_iter()
-                .map(|(op, entry)| encode_rusty_kaspa_entry_inline(op, entry)),
+            items,
             pin,
             MemSubtreeStore::new(),
             None,
@@ -544,21 +550,13 @@ impl VirtualShadowCommitment<RocksSubtreeStore> {
                 "persisted shadow store anchor does not match requested sink; clear store before rebuild".into(),
             ));
         }
-        let pin = if cfg.pin_depth == 0 {
-            16
-        } else {
-            cfg.pin_depth
-        };
         let items: Vec<(Key, InlineEntryBuf)> = initial_utxos
             .into_iter()
             .flatten()
             .map(|(op, entry)| encode_rusty_kaspa_entry_inline(op, entry))
             .collect();
-        let cfg = ShadowConfig {
-            pin_depth: pin,
-            ..cfg.clone()
-        };
-        Self::init_fresh_rocksdb_encoded(&cfg, anchor_block_hash, anchor_blue_score, 0, items)
+        let estimated_coins = items.len() as u64;
+        Self::init_fresh_rocksdb_encoded(cfg, anchor_block_hash, anchor_blue_score, estimated_coins, items)
     }
 }
 

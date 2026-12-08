@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Storage (no encoding, vector or hash change; the pin depth is local storage layout):
+
+- `recommended_pin_depth(n)` is the smallest L in 16 to 24 with n <= 32 * 2^L, so pages hold 16 to 32 coins on average from about 1M to 537M coins. It replaces a table that stopped at L = 21 above 32M coins. 10M coins now get L = 19 (was 20). L = 24 is the largest depth the engine accepts; its in-RAM top levels take at most 2.25 GiB (computed), reached only above 2^29 coins.
+- The bench defaults to the recommended depth (`--hybrid-pin-depth 0`; an explicit value still applies), and the shadow hook's in-memory and `open_or_init_rocksdb` builds use it instead of a fixed 16. The kaspad patch already passed the counted UTXO set and is unchanged.
+- Each fold records its page reads, writes, deletions and undo bytes (`FoldIo`, `HybridPmt::last_fold_io`, `HybridEpmtEngine::fold_io`); the bench prints them on a `FOLD-IO` line.
+
 ## 0.9.10 (Spec v2.4 revision 4; encodings and all three vector files unchanged)
 
 Fix release. Fixes first, then breaking changes.

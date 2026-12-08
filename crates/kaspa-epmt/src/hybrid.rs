@@ -220,20 +220,30 @@ impl<'a> AnchorWrite<'a> {
     }
 }
 
-/// Recommends a local storage `pin_depth` (`L`) for a given live UTXO count so individual
-/// RocksDB pages stay ~2.5-6 KB (16-40 leaves/page) and 10M-50M coin folds touch far fewer pages.
+/// Smallest pin depth `recommended_pin_depth` returns: 65,536 pages.
+pub const MIN_RECOMMENDED_PIN_DEPTH: u16 = 16;
+/// Largest pin depth the engine accepts (`TopArena::new`, `HybridPmt::new`): 16,777,216 pages.
+/// The in-RAM top levels hold at most `2 * 2^L - 1` nodes of 72 bytes, 2.25 GiB at `L = 24`
+/// (computed); `recommended_pin_depth` reaches it only above 2^29 coins.
+pub const MAX_PIN_DEPTH: u16 = 24;
+/// Most leaves a page holds on average under `recommended_pin_depth`.
+pub const MAX_LEAVES_PER_PAGE: u64 = 32;
+
+/// Recommends a local storage `pin_depth` (`L`) for a live UTXO count `n`: the smallest `L` in
+/// `MIN_RECOMMENDED_PIN_DEPTH..=MAX_PIN_DEPTH` with `n <= MAX_LEAVES_PER_PAGE * 2^L`. Above
+/// `2^16 * 16` coins and up to `2^24 * 32`, pages then hold 16 to 32 leaves on average
+/// (`16 < n / 2^L <= 32`), so the page count grows with `n` and a fold that changes `m` coins
+/// rewrites about `2^L * (1 - e^(-m / 2^L))` pages of bounded size, close to `m` pages once
+/// `2^L` is well above `m`. The in-RAM top levels take at most `144 * 2^L` bytes, at most
+/// about 9 bytes per coin on that range (computed). Below the range `L` stays at 16; above it
+/// `L` stays at 24 and pages grow with `n`.
 /// `pin_depth` is purely local storage layout and has zero effect on any consensus hash.
 #[inline]
 pub fn recommended_pin_depth(estimated_coins: u64) -> u16 {
-    if estimated_coins <= 2_000_000 {
-        16 // 65,536 buckets (~9 MiB TopArena)
-    } else if estimated_coins <= 8_000_000 {
-        18 // 262,144 buckets (~36 MiB TopArena)
-    } else if estimated_coins <= 32_000_000 {
-        20 // 1,048,576 buckets (~144 MiB TopArena)
-    } else {
-        21 // 2,097,152 buckets (~288 MiB TopArena)
-    }
+    let pages = estimated_coins.div_ceil(MAX_LEAVES_PER_PAGE).max(1);
+    // ceil(log2(pages)): 0 for one page.
+    let l = (u64::BITS - (pages - 1).leading_zeros()) as u16;
+    l.clamp(MIN_RECOMMENDED_PIN_DEPTH, MAX_PIN_DEPTH)
 }
 
 #[inline]
@@ -262,6 +272,48 @@ pub struct SubtreeTriple {
     pub hash: Hash48,
     pub count: u64,
     pub nbytes: u64,
+}
+
+/// Page store I/O of one epoch fold, counted at the page writer. Local storage accounting only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FoldIo {
+    /// Existing pages the fold read (one per page it changed).
+    pub pages_read: u64,
+    /// Serialized bytes of those pages.
+    pub bytes_read: u64,
+    /// Pages written with a new blob.
+    pub pages_written: u64,
+    /// Serialized bytes of those blobs.
+    pub bytes_written: u64,
+    /// Pages the fold emptied and deleted.
+    pub pages_deleted: u64,
+    /// Encoded bytes of the undo record committed with the fold (0 when none).
+    pub undo_bytes: u64,
+    /// Live pages in the store after the fold.
+    pub pages_after: u64,
+}
+
+impl FoldIo {
+    fn from_writes(writes: &[PageWrite], undo: Option<&EpochUndoEntry>) -> Self {
+        let mut io = FoldIo {
+            undo_bytes: undo.map_or(0, |u| u.encoded_len() as u64),
+            ..FoldIo::default()
+        };
+        for w in writes {
+            if let Some(len) = w.old_len {
+                io.pages_read += 1;
+                io.bytes_read += len as u64;
+            }
+            match &w.new_blob {
+                Some(b) => {
+                    io.pages_written += 1;
+                    io.bytes_written += b.len() as u64;
+                }
+                None => io.pages_deleted += u64::from(w.old_len.is_some()),
+            }
+        }
+        io
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2002,6 +2054,8 @@ pub struct HybridPmt<S: SubtreeStore> {
     /// Undo records kept behind the newest fold, when an engine needs more than
     /// `max_undo_epochs` (see `HybridEpmtEngine`); `None` keeps `max_undo_epochs`.
     undo_retention_epochs: Option<u64>,
+    /// Page I/O of the latest committed epoch fold (`batch_fold_epoch` or an engine's fold).
+    pub last_fold_io: FoldIo,
 }
 
 impl<S: SubtreeStore> HybridPmt<S> {
@@ -2012,6 +2066,7 @@ impl<S: SubtreeStore> HybridPmt<S> {
             max_undo_epochs: DEFAULT_MAX_UNDO_EPOCHS,
             last_folded_epoch: None,
             undo_retention_epochs: None,
+            last_fold_io: FoldIo::default(),
         })
     }
 
@@ -2438,6 +2493,10 @@ impl<S: SubtreeStore> HybridPmt<S> {
             self.store
                 .commit_epoch_batch_with_extras(Vec::new(), undo.as_ref(), prune_before, &extras)?;
         }
+        self.last_fold_io = FoldIo {
+            pages_after: self.store.page_count() as u64,
+            ..FoldIo::default()
+        };
         if record_undo || self.last_folded_epoch.map_or(true, |cur| epoch_id > cur) {
             self.last_folded_epoch = Some(epoch_id);
         }
@@ -2666,6 +2725,8 @@ impl<S: SubtreeStore> HybridPmt<S> {
         // anchor written with the pages carries the base_id they produce.
         let triple = self.top.apply_bucket_updates(&top_updates, meter, phase)?;
 
+        let mut io = FoldIo::from_writes(&writes, undo_entry.as_ref());
+
         // Step 5: Owning commit (chunked 16 MiB WriteBatches on RocksDB + inverse-op undo record
         // + extras in the final batch). On failure the TopArena goes back to the committed base.
         let committed = match self.commit_extras(&triple, anchor, delete_undo) {
@@ -2683,6 +2744,8 @@ impl<S: SubtreeStore> HybridPmt<S> {
                 .apply_bucket_updates(&old_triples, None, Phase::Unmetered);
             return Err(e);
         }
+        io.pages_after = self.store.page_count() as u64;
+        self.last_fold_io = io;
         if record_undo || self.last_folded_epoch.map_or(true, |cur| epoch_id > cur) {
             self.last_folded_epoch = Some(epoch_id);
         }
@@ -3193,6 +3256,8 @@ pub struct HybridEpmtEngine<S: SubtreeStore + 'static> {
     pub cancelled_total: u64,
     pub async_pipeline: bool,
     pub fold_ms: Vec<f64>,
+    /// Page I/O of each timed fold, in the order of `fold_ms`.
+    pub fold_io: Vec<FoldIo>,
 }
 
 impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
@@ -3459,6 +3524,7 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
             cancelled_total: 0,
             async_pipeline: true,
             fold_ms: Vec::new(),
+            fold_io: Vec::new(),
         };
         let cp = engine.current_checkpoint();
         engine.epoch_checkpoints.insert(epoch_id, cp);
@@ -4085,6 +4151,9 @@ impl<S: SubtreeStore + 'static> HybridEpmtEngine<S> {
 
         if let Some(ms) = fold_elapsed_ms {
             self.fold_ms.push(ms);
+            if let Some(h) = self.hyb.as_ref() {
+                self.fold_io.push(h.last_fold_io);
+            }
         }
 
         let empty_mmr = MmrState::empty();

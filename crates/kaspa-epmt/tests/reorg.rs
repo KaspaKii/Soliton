@@ -1366,7 +1366,7 @@ fn crash_safe_incomplete_commit_from_unsorted_iter_and_inline_entries() {
     // Recommended pin_depth scaling ladder
     assert_eq!(kaspa_epmt::recommended_pin_depth(1_000_000), 16);
     assert_eq!(kaspa_epmt::recommended_pin_depth(5_000_000), 18);
-    assert_eq!(kaspa_epmt::recommended_pin_depth(10_000_000), 20);
+    assert_eq!(kaspa_epmt::recommended_pin_depth(10_000_000), 19);
     assert_eq!(kaspa_epmt::recommended_pin_depth(50_000_000), 21);
 }
 

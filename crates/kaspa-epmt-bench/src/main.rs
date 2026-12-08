@@ -39,7 +39,8 @@ struct Args {
     grind_bits: u16,
     #[arg(long, default_value_t = 32)]
     grind_keys: usize,
-    #[arg(long, default_value_t = 16)]
+    /// Pinned-subtree depth `L` (`1..=24`); 0 picks `recommended_pin_depth(coins)`
+    #[arg(long, default_value_t = 0)]
     hybrid_pin_depth: u16,
     /// Optional simulated inter-block pacing in ms (e.g. 100 = 10 BPS; 10 = 100 BPS (projection, above the 1 to 32 BPS defined in rusty-kaspa); 0 = tight loop)
     #[arg(long, default_value_t = 0)]
@@ -398,6 +399,28 @@ fn run_with_store<S, FReopen>(
             if args.no_meter { "off" } else { "on" }
         );
     };
+
+    // Page store I/O per timed fold, counted at the page writer (see `FoldIo`).
+    {
+        let io = &hyb_engine.fold_io;
+        let n = io.len().max(1) as f64;
+        let mean = |f: &dyn Fn(&kaspa_epmt::FoldIo) -> f64| io.iter().map(f).sum::<f64>() / n;
+        let max_written = io.iter().map(|x| x.bytes_written).max().unwrap_or(0);
+        println!(
+            "FOLD-IO hybrid: folds={} pin_depth={} mean_pages_after={:.0} mean_pages_read={:.0} mean_pages_written={:.0} mean_pages_deleted={:.1} mean_share_touched={:.4} mean_bytes_read={:.0} mean_bytes_written={:.0} max_bytes_written={} mean_undo_bytes={:.0}",
+            io.len(),
+            args.hybrid_pin_depth,
+            mean(&|x| x.pages_after as f64),
+            mean(&|x| x.pages_read as f64),
+            mean(&|x| x.pages_written as f64),
+            mean(&|x| x.pages_deleted as f64),
+            mean(&|x| (x.pages_written + x.pages_deleted) as f64 / x.pages_after.max(1) as f64),
+            mean(&|x| x.bytes_read as f64),
+            mean(&|x| x.bytes_written as f64),
+            max_written,
+            mean(&|x| x.undo_bytes as f64),
+        );
+    }
 
     let Some(epmt) = epmt else {
         lat_hyb_us.sort_by(|a, b| a.partial_cmp(b).unwrap());

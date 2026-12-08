@@ -22,7 +22,7 @@ pub use hybrid::{
     engine_params_digest, recommended_pin_depth, resume_epoch, top_bits, CommitExtras,
     EpochUndoEntry, HybridEpmtEngine, HybridPmt, MemSubtreeStore, PageWrite, PersistedAnchor,
     SubtreeStore, SubtreeTriple, TopArena, UtxoStepBack, DEFAULT_MAX_UNDO_EPOCHS, MAX_UNDO_OPS,
-    RESUME_EPOCHS_BELOW_SINK,
+    RESUME_EPOCHS_BELOW_SINK, FoldIo, MAX_LEAVES_PER_PAGE, MAX_PIN_DEPTH, MIN_RECOMMENDED_PIN_DEPTH,
 };
 pub use mmr::{
     build_diff_merkle_proof, build_mmr_inclusion_proof, diff_merkle_root,
